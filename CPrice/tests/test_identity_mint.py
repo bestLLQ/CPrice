@@ -56,6 +56,18 @@ def test_template_sk_has_builtin_fallback_without_device_file(monkeypatch, tmp_p
     assert len(sk) == 92
 
 
+def test_template_sk_does_not_read_stale_local_device_file(monkeypatch, tmp_path):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("CPRICE_FALLBACK_SK", raising=False)
+    local_profile = tmp_path / "device" / "device_profile.json"
+    local_profile.parent.mkdir(parents=True)
+    local_profile.write_text(json.dumps({"sk": "F" * 92}), encoding="utf-8")
+    from backend import identity
+
+    monkeypatch.setattr(identity, "app_root", lambda: tmp_path)
+    assert identity.template_sk() == identity.GENERIC_FALLBACK_SK
+
+
 def test_template_sk_can_be_overridden(monkeypatch, tmp_path):
     monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("CPRICE_FALLBACK_SK", "E" * 92)

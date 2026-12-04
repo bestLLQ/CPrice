@@ -7,8 +7,8 @@ user data dir and reused for later logins (device must stay stable for the
 login session, edk is derived from uuid+oaid).
 
 SK minting needs network access to https://dav.dewu.com/call (one request per
-install).  If it fails we fall back to the SK shipped in the bundled template
-``device/device_profile.json`` so login can still proceed.
+install).  If it fails we fall back to an embedded bootstrap SK, so first-run
+login does not depend on any pre-existing local device file.
 """
 from __future__ import annotations
 
@@ -223,27 +223,16 @@ def _valid_sk(value: Any) -> str:
 
 
 def template_sk() -> str:
-    """Return an override/template SK, then the built-in bootstrap SK.
+    """Return the explicit override or built-in bootstrap SK.
 
-    The bundled ``device_profile.json`` must never be required for startup:
-    device data is intentionally excluded from Git and may not exist in a
-    PyInstaller build.  Without the final built-in fallback, any Windows mint
-    failure leaves first-run users with no SK at all.
+    Startup must not depend on any pre-existing local device data.  The
+    fallback is therefore embedded in the application: only an environment
+    variable can override it.  A missing/stale ``device_profile.json`` can
+    never block first-run provisioning.
     """
     env_sk = _valid_sk(os.environ.get("CPRICE_FALLBACK_SK"))
     if env_sk:
         return env_sk
-    for cand in (
-        app_root() / "device" / "device_profile.json",
-        app_root().parent / "device" / "device_profile.json",
-    ):
-        try:
-            if cand.is_file():
-                sk = _valid_sk(json.loads(cand.read_text(encoding="utf-8")).get("sk"))
-                if sk:
-                    return sk
-        except Exception:
-            continue
     return _valid_sk(GENERIC_FALLBACK_SK)
 
 
