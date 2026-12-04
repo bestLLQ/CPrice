@@ -13,6 +13,53 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+# Keep the redirected stream alive for the whole process lifetime.
+_STDIO_STREAM = None
+
+
+def _ensure_stdio() -> None:
+    """PyInstaller windowed builds (console=False) set stdio to None.
+
+    Uvicorn's default formatter calls ``sys.stdout.isatty()`` and logging
+    handlers write to ``sys.stderr``; both crash when those are ``None``.
+    Redirect them to a log file inside the app data directory instead.
+    """
+    global _STDIO_STREAM
+    if sys.stdout is not None and sys.stderr is not None:
+        return
+    stream = None
+    try:
+        from backend.paths import data_dir
+
+        log_dir = data_dir() / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        stream = open(log_dir / "cprice.log", "a", encoding="utf-8", buffering=1)
+    except Exception:  # noqa: BLE001 - never block startup on logging
+        try:
+            stream = open(os.devnull, "w", encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            return
+    _STDIO_STREAM = stream
+    if sys.stdout is None:
+        sys.stdout = stream
+    if sys.stderr is None:
+        sys.stderr = stream
+    if sys.stdin is None:
+        try:
+            sys.stdin = open(os.devnull, "r", encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _uvicorn_config(app, port: int):
+    import uvicorn
+
+    # log_config=None skips uvicorn's dictConfig/formatter (the isatty crash).
+    return uvicorn.Config(
+        app, host="127.0.0.1", port=port,
+        log_level="warning", log_config=None, access_log=False,
+    )
+
 
 def _pick_port(preferred: int = 8788) -> int:
     for port in [preferred] + list(range(preferred + 1, preferred + 30)):
@@ -23,13 +70,24 @@ def _pick_port(preferred: int = 8788) -> int:
 
 
 def main() -> int:
+    _ensure_stdio()
+
+    import logging
+
     import uvicorn
+
     from backend.app import app
+
+    logging.basicConfig(
+        level=logging.WARNING,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        force=True,
+    )
 
     port = int(os.environ.get("CPRICE_PORT") or _pick_port(8788))
     url = f"http://127.0.0.1:{port}"
 
-    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning"))
+    server = uvicorn.Server(_uvicorn_config(app, port))
     t = threading.Thread(target=server.run, daemon=True)
     t.start()
 
