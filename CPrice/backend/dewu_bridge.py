@@ -1,0 +1,689 @@
+"""Bridge between CPrice FastAPI backend and 5.72.0/code (login572 + dewu572)."""
+from __future__ import annotations
+
+import json
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from .paths import code_572_dir, profile_file, session_file
+
+_CODE_DIR = str(code_572_dir())
+if _CODE_DIR not in sys.path:
+    sys.path.insert(0, _CODE_DIR)
+
+# Fallback Dewu top-level categories when search response does not expose a facet tree.
+FALLBACK_CATEGORIES = [
+    {"id": "all", "name": "全部分类", "param_key": ""},
+    {"id": "shoes", "name": "鞋类", "param_key": "catNames"},
+    {"id": "clothes", "name": "服饰", "param_key": "catNames"},
+    {"id": "bags", "name": "箱包", "param_key": "catNames"},
+    {"id": "accessories", "name": "配饰", "param_key": "catNames"},
+    {"id": "watches", "name": "手表", "param_key": "catNames"},
+    {"id": "digital", "name": "数码", "param_key": "catNames"},
+    {"id": "beauty", "name": "美妆", "param_key": "catNames"},
+    {"id": "sports", "name": "运动户外", "param_key": "catNames"},
+]
+
+
+def _ensure_profile(force: bool = False) -> dict[str, Any]:
+    """First run: generate a brand-new device identity + mint an SK for it."""
+    from . import identity
+
+    prof = identity.ensure_profile(force=force)
+    # Validate the same keys login572 relies on.
+    for k in ("uuid", "oaid", "shumeiid_fingerprint", "sk"):
+        if not prof.get(k):
+            raise RuntimeError(f"设备身份缺少 {k}（profile: {profile_file()}）")
+    return prof
+
+
+def _load_or_init_identity() -> tuple[dict[str, Any], dict[str, Any]]:
+    import login572
+
+    prof = _ensure_profile()
+    sf = session_file()
+    state = login572.load_state(str(sf))
+    # No identity yet, or the device was regenerated -> fresh session identity.
+    if not state.get("uuid") or state.get("uuid") != prof["uuid"]:
+        phone = str(state.get("phone") or "")
+        state = login572.new_identity(prof)
+        if phone:
+            state["phone"] = phone
+        login572.save_state(str(sf), state)
+    elif state.get("sk") != prof.get("sk"):
+        state["sk"] = prof["sk"]
+        login572.save_state(str(sf), state)
+    return state, prof
+
+
+def _save_login_result(state: dict[str, Any], resp: dict[str, Any], phone: str) -> dict[str, Any]:
+    import login572
+
+    data = resp.get("data") or {}
+    if isinstance(data, dict):
+        login_tok = data.get("loginToken") or ""
+        x_tok = data.get("token") or data.get("xAuthToken") or ""
+        if x_tok and not x_tok.lower().startswith("bearer "):
+            x_tok = "Bearer " + x_tok
+        jwt_info = login572.jwt_payload(x_tok) if x_tok else {}
+        state.update({
+            "phone": phone,
+            "user_id": data.get("userId") or jwt_info.get("userId") or state.get("user_id", ""),
+            "user_name": data.get("userName") or state.get("user_name", ""),
+            "login_token": login_tok,
+            "x_auth_token": x_tok,
+            "logged_in_at": int(time.time()),
+        })
+        login572.save_state(str(session_file()), state)
+    return state
+
+
+def _device_fields() -> dict[str, Any]:
+    """Masked device identity for the login card."""
+    try:
+        from . import identity
+
+        info = identity.profile_info()
+    except Exception:
+        return {"device_ready": False}
+    if not info:
+        return {"device_ready": False}
+    return {
+        "device_ready": True,
+        "device_model": info.get("device_trait", ""),
+        "device_brand": info.get("device_brand", ""),
+        "device_sk_source": info.get("sk_source", ""),
+        "uuid_prefix": info.get("uuid_prefix", ""),
+        "sk_prefix": info.get("sk_prefix", ""),
+        "device_created_at": info.get("created_at"),
+    }
+
+
+def _anonymous_status() -> dict[str, Any]:
+    return {
+        "logged_in": False, "phone": "", "user_id": "", "user_name": "",
+        "uuid": "", **_device_fields(),
+    }
+
+
+def auth_status() -> dict[str, Any]:
+    sf = session_file()
+    if not sf.is_file():
+        return _anonymous_status()
+    try:
+        st = json.loads(sf.read_text(encoding="utf-8"))
+    except Exception:
+        return _anonymous_status()
+    tok = str(st.get("login_token") or "").strip()
+    x_tok = str(st.get("x_auth_token") or "").strip()
+    phone = str(st.get("phone") or "")
+    masked = (phone[:3] + "****" + phone[-4:]) if len(phone) >= 7 else phone
+    info: dict[str, Any] = {
+        "logged_in": bool(tok and x_tok),
+        "phone": masked,
+        "user_id": str(st.get("user_id") or ""),
+        "user_name": str(st.get("user_name") or ""),
+        "uuid": str(st.get("uuid") or ""),
+        "logged_in_at": st.get("logged_in_at"),
+    }
+    info.update(_device_fields())
+    if not info.get("uuid_prefix"):
+        info["uuid_prefix"] = str(st.get("uuid") or "")[:8]
+    return info
+
+
+def reset_device() -> dict[str, Any]:
+    """Rotate uuid/oaid/fingerprint + SK, keeping only the phone number.
+
+    This logs the account out and creates fresh skc/adi/ltk/shumeiid values so
+    the next login uses an entirely new device identity.
+    """
+    import login572
+
+    sf = session_file()
+    old = login572.load_state(str(sf)) if sf.is_file() else {}
+    phone = str(old.get("phone") or "")
+    prof = _ensure_profile(force=True)
+    state = login572.new_identity(prof)
+    if phone:
+        state["phone"] = phone
+    login572.save_state(str(sf), state)
+    return {"ok": True, "msg": "已生成全新的设备身份与 SK，请重新登录", **auth_status()}
+
+
+def logout() -> None:
+    sf = session_file()
+    if not sf.is_file():
+        return
+    try:
+        st = json.loads(sf.read_text(encoding="utf-8"))
+    except Exception:
+        st = {}
+    for k in ("login_token", "x_auth_token", "user_id", "user_name"):
+        st.pop(k, None)
+    sf.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _handle_485_and_retry(resp: dict[str, Any], state: dict[str, Any], prof: dict[str, Any], retry_fn):
+    import login572
+
+    code = resp.get("code")
+    if str(code) != "485":
+        return resp
+    sid = login572.extract_sid(resp)
+    if not sid:
+        return resp
+    try:
+        solved = login572.solve_485(sid, state, prof)
+    except Exception as exc:  # missing playwright / optional captcha deps
+        return {
+            "code": 485,
+            "msg": "触发设备验证(485)：自动过验证组件不可用，请重试或改用密码登录"
+                   "（可选安装 playwright 后支持自动过验证）",
+            "captcha": {"ok": False, "error": str(exc)[:300]},
+        }
+    if not solved.get("ok"):
+        return {"code": 485, "msg": "485 验证码自动识别未通过，请重试", "captcha": solved}
+    return retry_fn()
+
+
+def send_sms_code(phone: str) -> dict[str, Any]:
+    import login572
+
+    state, prof = _load_or_init_identity()
+    resp = login572.send_captcha(state, phone)
+    resp = _handle_485_and_retry(resp, state, prof, lambda: login572.send_captcha(state, phone))
+    ok = str(resp.get("code")) == "200"
+    return {"ok": ok, "code": resp.get("code"), "msg": resp.get("msg") or ("发送成功" if ok else "发送失败"), "raw": resp}
+
+
+def login_sms(phone: str, code: str) -> dict[str, Any]:
+    import login572
+
+    state, prof = _load_or_init_identity()
+    resp = login572.union_login(state, phone, code)
+    resp = _handle_485_and_retry(resp, state, prof, lambda: login572.union_login(state, phone, code))
+    ok = str(resp.get("code")) == "200" and bool((resp.get("data") or {}).get("loginToken"))
+    if ok:
+        _save_login_result(state, resp, phone)
+    return {
+        "ok": ok,
+        "code": resp.get("code"),
+        "msg": resp.get("msg") or ("登录成功" if ok else "登录失败"),
+        "status": auth_status(),
+    }
+
+
+def login_password(phone: str, password: str) -> dict[str, Any]:
+    import login572
+
+    state, prof = _load_or_init_identity()
+    resp = login572.union_login_pwd(state, phone, password)
+    resp = _handle_485_and_retry(resp, state, prof, lambda: login572.union_login_pwd(state, phone, password))
+    ok = str(resp.get("code")) == "200" and bool((resp.get("data") or {}).get("loginToken"))
+    if ok:
+        _save_login_result(state, resp, phone)
+    return {
+        "ok": ok,
+        "code": resp.get("code"),
+        "msg": resp.get("msg") or ("登录成功" if ok else "登录失败"),
+        "status": auth_status(),
+    }
+
+
+def get_session():
+    from dewu572.client import Session
+
+    st = auth_status()
+    if not st["logged_in"]:
+        raise RuntimeError("请先登录得物账号")
+    _ensure_profile()
+    return Session.from_device(str(session_file()), str(profile_file()))
+
+
+def extract_categories(search_resp: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract filter categories from search/list response if present."""
+    data = search_resp.get("data") if isinstance(search_resp, dict) else None
+    if not isinstance(data, dict):
+        return list(FALLBACK_CATEGORIES)
+
+    found: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+
+    def _add(cid: Any, name: Any, count: Any = None, param_key: str = "frontCategoryIds") -> None:
+        text = str(name or "").strip()
+        if not text or text in seen_names:
+            return
+        seen_names.add(text)
+        found.append({
+            "id": str(cid if cid not in (None, "") else text),
+            "name": text,
+            "count": int(count) if isinstance(count, (int, float)) else None,
+            "param_key": param_key,
+        })
+
+    # 1) Parse /search/entry/search/screen -> data.screenViews (key='frontCategoryId' / title='商品分类')
+    screen_views = data.get("screenViews")
+    if isinstance(screen_views, list):
+        for sv in screen_views:
+            if not isinstance(sv, dict):
+                continue
+            sv_key = str(sv.get("key") or "")
+            sv_title = str(sv.get("title") or "")
+            if sv_key == "frontCategoryId" or "分类" in sv_title:
+                for entry in (sv.get("entries") or []):
+                    if isinstance(entry, dict):
+                        _add(
+                            entry.get("value") or entry.get("id") or entry.get("name"),
+                            entry.get("name"),
+                            entry.get("count"),
+                            param_key="frontCategoryId",
+                        )
+
+    # 2) Inspect other common facet/filter keys in Dewu search responses.
+    if not found:
+        for key in ("filterList", "categoryList", "frontCategoryList", "facets", "aggList", "tabs"):
+            nodes = data.get(key)
+            if not isinstance(nodes, list):
+                continue
+            for node in nodes:
+                if not isinstance(node, dict):
+                    continue
+                node_name = str(node.get("name") or node.get("title") or "")
+                items = node.get("items") or node.get("values") or node.get("children") or node.get("list")
+                if isinstance(items, list) and ("类" in node_name or "category" in key.lower() or key == "categoryList"):
+                    for sub in items:
+                        if isinstance(sub, dict):
+                            _add(sub.get("id") or sub.get("value") or sub.get("categoryId"),
+                                 sub.get("name") or sub.get("title") or sub.get("label"),
+                                 sub.get("count"))
+                elif node.get("categoryId") or node.get("id"):
+                    _add(node.get("categoryId") or node.get("id"),
+                         node.get("name") or node.get("title"),
+                         node.get("count"))
+
+    # Also infer categories from returned product list if facet tree was empty.
+    if not found:
+        for item in (data.get("productList") or data.get("list") or []):
+            if not isinstance(item, dict):
+                continue
+            cname = item.get("categoryName") or item.get("level1CategoryName") or item.get("level2CategoryName")
+            cid = item.get("categoryId") or item.get("level1CategoryId") or cname
+            if cname:
+                _add(cid, cname, param_key="categoryName")
+
+    if not found:
+        return list(FALLBACK_CATEGORIES)
+    return [{"id": "all", "name": "全部分类", "count": None, "param_key": ""}] + found
+
+
+def _unwrap(resp: Any) -> dict[str, Any]:
+    """Unwrap dewu572 Session.call() envelope {'status'/'headers'/'body': ...}."""
+    if not isinstance(resp, dict):
+        return {}
+    if isinstance(resp.get("body"), dict):
+        return resp["body"]
+    return resp
+
+
+def search_brand_categories(brand: str) -> dict[str, Any]:
+    from dewu572 import api
+
+    sess = get_session()
+    raw = api.search_screen(sess, brand, page=0, limit=20)
+    resp = _unwrap(raw)
+    code = resp.get("code")
+    if code is not None and str(code) != "200":
+        raise RuntimeError(f"搜索分类失败: code={code} msg={resp.get('msg')}")
+    cats = extract_categories(resp)
+    return {"brand": brand, "categories": cats, "code": code, "msg": resp.get("msg")}
+
+
+def search_brand_page(brand: str, category: dict[str, Any] | None, page: int = 0, limit: int = 20) -> list[dict[str, Any]]:
+    from dewu572 import api
+
+    sess = get_session()
+    keyword = brand
+    if category and category.get("id") not in (None, "", "all"):
+        cname = str(category.get("name") or "").strip()
+        if cname and cname != "全部分类":
+            keyword = f"{brand} {cname}"
+    resp = _unwrap(api.search(sess, keyword, page=page, limit=limit))
+    code = resp.get("code")
+    if code is not None and str(code) != "200":
+        raise RuntimeError(f"搜索商品失败({keyword}): code={code} msg={resp.get('msg')}")
+    data = resp.get("data") if isinstance(resp, dict) else {}
+    if not isinstance(data, dict):
+        return []
+    raw_list = data.get("productList") or data.get("list") or []
+    return [x for x in raw_list if isinstance(x, dict)]
+
+
+def is_custom_product(item: dict[str, Any], custom_keywords: list[str]) -> tuple[bool, str]:
+    """Filter out customized / DIY / bespoke products."""
+    for flag_key in ("isCustom", "customized", "isCustomized"):
+        val = item.get(flag_key)
+        if val in (True, 1, "1", "true"):
+            return True, f"字段标记({flag_key})"
+    custom_type = item.get("customType")
+    if custom_type not in (None, 0, "", "0"):
+        return True, f"定制类型(customType={custom_type})"
+
+    title = str(item.get("title") or item.get("spuTitle") or item.get("shortTitle") or "")
+    for kw in custom_keywords:
+        if kw and kw in title:
+            return True, f"标题命中「{kw}」"
+
+    # Also check tags/labels if present
+    for tag_key in ("tags", "labels", "tagList"):
+        tags = item.get(tag_key)
+        if isinstance(tags, list):
+            joined = " ".join(str(t.get("name") or t.get("text") or t) if isinstance(t, dict) else str(t) for t in tags)
+            for kw in custom_keywords:
+                if kw and kw in joined:
+                    return True, f"标签命中「{kw}」"
+
+    return False, ""
+
+
+def _fen_to_yuan(val: Any) -> float | None:
+    if val in (None, "", 0, "0"):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    if num <= 0:
+        return None
+    return round(num / 100.0, 2)
+
+
+def _extract_channels(sess: Any, spu_id: int, gap_seconds: float) -> dict[str, Any]:
+    """Fetch sale_center_info (0 & 2) + income_info to extract 普通发货/闪电发货/到手价."""
+    from dewu572 import api
+
+    channel_skus: dict[int, dict[int, float]] = {}  # bidType -> {skuId: price_yuan}
+    sku_names: dict[int, str] = {}
+    channel_captions: dict[int, str] = {}
+    article_num = ""
+
+    for bt in (0, 2):
+        try:
+            sc = _unwrap(api.sale_center_info(sess, spu_id, bid_type=bt))
+            if str(sc.get("code")) == "200":
+                sd = sc.get("data") or {}
+                article_num = article_num or str(sd.get("articleNumber") or "")
+                for ch in (sd.get("bidChannelList") or []):
+                    if not isinstance(ch, dict):
+                        continue
+                    c_bt = ch.get("bidType")
+                    if c_bt is None:
+                        continue
+                    c_bt = int(c_bt)
+                    if ch.get("caption"):
+                        channel_captions[c_bt] = str(ch["caption"])
+                    for sku in (ch.get("skuList") or []):
+                        if not isinstance(sku, dict) or not sku.get("skuId"):
+                            continue
+                        sid = int(sku["skuId"])
+                        sku_names.setdefault(sid, str(sku.get("skuProp") or sku.get("size") or ""))
+                        p = _fen_to_yuan(sku.get("price"))
+                        if p is not None:
+                            channel_skus.setdefault(c_bt, {})[sid] = p
+        except Exception:
+            pass
+        time.sleep(max(0.2, gap_seconds * 0.25))
+
+    income_skus: dict[int, dict[int, float]] = {}  # bidType -> {skuId: income_yuan}
+    try:
+        inc = _unwrap(api.income_info(sess, spu_id))
+        if str(inc.get("code")) == "200":
+            for grp in (inc.get("data") or []):
+                if not isinstance(grp, dict) or grp.get("bidType") is None:
+                    continue
+                g_bt = int(grp["bidType"])
+                for item in (grp.get("skuIncomeList") or []):
+                    if isinstance(item, dict) and item.get("skuId"):
+                        ip = _fen_to_yuan(item.get("incomePrice"))
+                        if ip is not None:
+                            income_skus.setdefault(g_bt, {})[int(item["skuId"])] = ip
+    except Exception:
+        pass
+
+    def _min_val(mapping: dict[int, float]) -> float | None:
+        return min(mapping.values()) if mapping else None
+
+    all_sids = sorted(set(sku_names) | {sid for m in income_skus.values() for sid in m})
+    sku_table = []
+    for sid in all_sids[:40]:
+        sku_table.append({
+            "sku_id": sid,
+            "size": sku_names.get(sid, ""),
+            "normal_price": channel_skus.get(0, {}).get(sid),
+            "normal_income": income_skus.get(0, {}).get(sid),
+            "lightning_price": channel_skus.get(5, {}).get(sid),
+            "lightning_income": income_skus.get(5, {}).get(sid),
+            "instant_price": channel_skus.get(2, {}).get(sid),
+            "instant_income": income_skus.get(2, {}).get(sid),
+        })
+
+    return {
+        "article_number": article_num,
+        "normal_price": _min_val(channel_skus.get(0, {})),
+        "normal_income": _min_val(income_skus.get(0, {})),
+        "lightning_price": _min_val(channel_skus.get(5, {})),
+        "lightning_income": _min_val(income_skus.get(5, {})),
+        "instant_price": _min_val(channel_skus.get(2, {})),
+        "instant_income": _min_val(income_skus.get(2, {})),
+        "captions": {str(k): v for k, v in channel_captions.items()},
+        "sku_table": sku_table,
+    }
+
+
+def fetch_product_pricing(spu_id: int, search_item: dict[str, Any], gap_seconds: float = 1.0) -> dict[str, Any]:
+    """Fetch detail_v5 + sale_center_info + income_info + last_sold_list."""
+    from dewu572 import api
+
+    sess = get_session()
+    pvid = int(search_item.get("propertyValueId") or 0)
+    sku_id = int(search_item.get("skuId") or 0)
+
+    detail_resp = _unwrap(api.detail_v5(sess, spu_id, sku_id=sku_id, property_value_id=pvid))
+    detail_data = (detail_resp.get("data") or {}) if isinstance(detail_resp, dict) else {}
+    detail = detail_data.get("detail") or {}
+    price_block = detail_data.get("price") or {}
+    price_item = price_block.get("item") or {}
+
+    product_price = _fen_to_yuan(detail.get("authPrice") or detail.get("originalPrice"))
+    sale_price = _fen_to_yuan(price_item.get("price") or search_item.get("price"))
+
+    # Scan SKUs if available for min/max sale price range
+    sku_prices = []
+    for sku in (detail_data.get("skus") or []):
+        if isinstance(sku, dict):
+            p = _fen_to_yuan(sku.get("price"))
+            if p is not None:
+                sku_prices.append(p)
+    if sku_prices:
+        sale_price = min(sku_prices) if sale_price is None else min(sale_price, min(sku_prices))
+        sale_price_max = max(sku_prices)
+    else:
+        sale_price_max = sale_price
+
+    time.sleep(max(0.2, gap_seconds * 0.25))
+    channels = _extract_channels(sess, spu_id, gap_seconds)
+    if sale_price is None:
+        sale_price = channels.get("normal_price") or channels.get("lightning_price")
+
+    time.sleep(max(0.2, gap_seconds * 0.25))
+    sold_resp = _unwrap(api.last_sold_list(sess, spu_id, limit=50, property_value_id=pvid))
+    sold_data = (sold_resp.get("data") or {}) if isinstance(sold_resp, dict) else {}
+    sold_rows = sold_data.get("list") or []
+    if not sold_rows and not sold_data.get("priceTrendPointList") and pvid:
+        sold_resp = _unwrap(api.last_sold_list(sess, spu_id, limit=50, property_value_id=0))
+        sold_data = (sold_resp.get("data") or {}) if isinstance(sold_resp, dict) else {}
+        sold_rows = sold_data.get("list") or []
+
+    points: list[dict[str, Any]] = []
+    # Prefer official daily trend arrays from [937] last-sold-list when available
+    trend_series = (
+        sold_data.get("simplifiedPriceTrendPoints")
+        or sold_data.get("priceTrendPointList")
+        or []
+    )
+    for row in trend_series:
+        if not isinstance(row, dict):
+            continue
+        p = _fen_to_yuan(row.get("avgPrice") or row.get("price"))
+        if p is None:
+            continue
+        dt = str(row.get("time") or row.get("fullTime") or "")
+        points.append({"date": dt, "price": p})
+
+    if not points:
+        for row in reversed(sold_data.get("latestTabPointList") or []):
+            if not isinstance(row, dict):
+                continue
+            p = _fen_to_yuan(row.get("avgPrice") or row.get("price"))
+            if p is None:
+                continue
+            dt = str(row.get("fullTime") or row.get("avgPriceText") or "")
+            points.append({"date": dt, "price": p})
+
+    if not points:
+        for row in reversed(sold_rows):
+            if not isinstance(row, dict):
+                continue
+            p = _fen_to_yuan(row.get("price"))
+            if p is None:
+                continue
+            dt = str(row.get("formatTime") or row.get("soldTime") or row.get("time") or "")
+            points.append({"date": dt, "price": p})
+
+    trend_avg = trend_min = trend_max = change_pct = None
+    direction = "flat"
+    if points:
+        prices = [pt["price"] for pt in points]
+        trend_avg = round(sum(prices) / len(prices), 2)
+        trend_min = min(prices)
+        trend_max = max(prices)
+        if len(prices) >= 2 and prices[0] > 0:
+            change_pct = round((prices[-1] - prices[0]) / prices[0] * 100.0, 2)
+            if change_pct > 1.0:
+                direction = "up"
+            elif change_pct < -1.0:
+                direction = "down"
+
+    return {
+        "spu_id": spu_id,
+        "title": str(detail.get("title") or search_item.get("title") or ""),
+        "article_number": str(detail.get("articleNumber") or channels.get("article_number") or search_item.get("articleNumber") or ""),
+        "image_url": str(detail.get("logoUrl") or search_item.get("logoUrl") or ""),
+        "product_price": product_price,
+        "sale_price": sale_price,
+        "sale_price_max": sale_price_max,
+        "trend_avg": trend_avg,
+        "trend_min": trend_min,
+        "trend_max": trend_max,
+        "trend_change_pct": change_pct,
+        "trend_direction": direction,
+        "trend_points": points,
+        "channels": channels,
+    }
+
+
+TRADE_TYPE_MAP = {0: "普通发货", 1: "全球购·韩国", 2: "闪电直发", 3: "全球购", 5: "保税直发", 95: "95分"}
+
+
+def fetch_buy_prices(spu_id: int, sku_id: int = 0) -> dict[str, Any]:
+    """Fetch all sizes/specs and buyer purchase channels (保税直发/全球购/顺丰速运等)."""
+    from dewu572 import api
+
+    sess = get_session()
+    skus: list[dict[str, Any]] = []
+    seen_sids: set[int] = set()
+
+    # 1) Try sku_selector(scene="BUY") for buyer-side sizes/specs
+    try:
+        sel = _unwrap(api.sku_selector(sess, spu_id, scene="BUY"))
+        if str(sel.get("code")) == "200":
+            sd = sel.get("data") or {}
+            for s in (sd.get("skuList") or sd.get("skus") or []):
+                if not isinstance(s, dict) or not s.get("skuId"):
+                    continue
+                sid = int(s["skuId"])
+                if sid in seen_sids:
+                    continue
+                seen_sids.add(sid)
+                pv_parts = [
+                    str(s.get(k) or "").strip()
+                    for k in ("pvFirstStart", "pvSecondStart", "pvThirdStart", "skuProp", "size", "propName")
+                    if str(s.get(k) or "").strip()
+                ]
+                size_label = " / ".join(dict.fromkeys(pv_parts)) or str(sid)
+                skus.append({
+                    "sku_id": sid,
+                    "size": size_label,
+                    "price": _fen_to_yuan(s.get("price") or s.get("minPrice")),
+                })
+    except Exception:
+        pass
+
+    # 2) Fallback to sale_center_info if sku_selector returned empty
+    if not skus:
+        try:
+            sc = _unwrap(api.sale_center_info(sess, spu_id, bid_type=0))
+            if str(sc.get("code")) == "200":
+                for ch in ((sc.get("data") or {}).get("bidChannelList") or []):
+                    for s in (ch.get("skuList") or []):
+                        if not isinstance(s, dict) or not s.get("skuId"):
+                            continue
+                        sid = int(s["skuId"])
+                        if sid in seen_sids:
+                            continue
+                        seen_sids.add(sid)
+                        skus.append({
+                            "sku_id": sid,
+                            "size": str(s.get("skuProp") or s.get("size") or sid),
+                            "price": _fen_to_yuan(s.get("price")),
+                        })
+        except Exception:
+            pass
+
+    target_sku = int(sku_id or 0) or (skus[0]["sku_id"] if skus else 0)
+    channels: list[dict[str, Any]] = []
+    if target_sku:
+        multi = _unwrap(api.buy_layer_multi(sess, target_sku, spu_id, num=1))
+        if str(multi.get("code")) == "200":
+            mdata = multi.get("data") or {}
+            for i, c in enumerate(mdata.get("tradeChannelInfoList") or []):
+                if not isinstance(c, dict):
+                    continue
+                details = c.get("details") or []
+                tt = c.get("tradeType")
+                name = str(
+                    c.get("tradeDesc")
+                    or (details[0].get("channelName") if details and isinstance(details[0], dict) else "")
+                    or TRADE_TYPE_MAP.get(tt, "")
+                    or f"渠道{i + 1}"
+                )
+                channels.append({
+                    "name": name,
+                    "trade_type": tt,
+                    "trade_type_text": TRADE_TYPE_MAP.get(tt, str(tt) if tt is not None else ""),
+                    "bid_type": c.get("bidType"),
+                    "price": _fen_to_yuan(c.get("price")),
+                    "active_price": _fen_to_yuan(c.get("activePrice")),
+                    "arrival": str(c.get("arrivalTimeText") or ""),
+                    "additive_desc": str(c.get("additiveDesc") or ""),
+                })
+
+    return {
+        "spu_id": spu_id,
+        "selected_sku_id": target_sku,
+        "skus": skus,
+        "channels": channels,
+    }

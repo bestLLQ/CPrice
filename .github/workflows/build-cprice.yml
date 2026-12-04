@@ -1,0 +1,65 @@
+name: Build CPrice
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "CPrice/**"
+      - "code/**"
+      - ".github/workflows/build-cprice.yml"
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            artifact: CPrice-windows
+          - name: macOS
+            os: macos-latest
+            artifact: CPrice-macos
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: CPrice
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: CPrice/requirements.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: CPrice/frontend/package-lock.json
+
+      - name: Install Python deps
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "setuptools<80" "backports.tarfile" -r requirements.txt "pyinstaller>=6.10" pytest httpx
+
+      - name: Build frontend
+        working-directory: CPrice/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run tests
+        run: python -m pytest -q
+
+      - name: Package
+        run: pyinstaller build.spec --noconfirm --clean
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: CPrice/dist/
+          if-no-files-found: error
+          retention-days: 14

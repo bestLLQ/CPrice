@@ -1,0 +1,700 @@
+"""CPrice FastAPI application (API + static Vite/Vue3 frontend)."""
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import re
+import threading
+import time
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, File, Form, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import db, dewu_bridge, sourcing
+from .paths import frontend_dist_dir, image_cache_dir
+
+app = FastAPI(title="CPrice", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+_TASK_CONTROLS: dict[str, dict[str, bool]] = {}
+_LOCK = threading.Lock()
+
+
+class PwdLoginReq(BaseModel):
+    phone: str
+    password: str
+
+
+class SmsSendReq(BaseModel):
+    phone: str
+
+
+class SmsLoginReq(BaseModel):
+    phone: str
+    code: str
+
+
+class BrandParseReq(BaseModel):
+    text: str = ""
+
+
+class BrandCatReq(BaseModel):
+    brand: str
+
+
+class TaskStartReq(BaseModel):
+    brands: list[str]
+    categories: list[dict[str, Any]] = []
+
+
+class SettingsReq(BaseModel):
+    custom_keywords: list[str] | None = None
+    request_gap_seconds: float | None = None
+    max_pages_per_query: int | None = None
+    max_products_per_query: int | None = None
+
+
+class SourcingStartReq(BaseModel):
+    mode: str = "overseas"  # overseas | domestic (bargain info merged into both)
+    keyword: str
+    max_spus: int = 10
+    max_skus_per_spu: int = 5
+    min_price: float | None = None
+    max_price: float | None = None
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    db.init_db()
+
+
+@app.get("/api/health")
+def api_health():
+    return {"ok": True, "service": "CPrice", "auth": dewu_bridge.auth_status()}
+
+
+@app.get("/api/auth/status")
+def api_auth_status():
+    return {"ok": True, **dewu_bridge.auth_status()}
+
+
+@app.post("/api/auth/login/pwd")
+def api_login_pwd(req: PwdLoginReq):
+    try:
+        res = dewu_bridge.login_password(req.phone.strip(), req.password)
+        return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "msg": str(exc)}, status_code=500)
+
+
+@app.post("/api/auth/sms/send")
+def api_sms_send(req: SmsSendReq):
+    try:
+        res = dewu_bridge.send_sms_code(req.phone.strip())
+        return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "msg": str(exc)}, status_code=500)
+
+
+@app.post("/api/auth/login/sms")
+def api_login_sms(req: SmsLoginReq):
+    try:
+        res = dewu_bridge.login_sms(req.phone.strip(), req.code.strip())
+        return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "msg": str(exc)}, status_code=500)
+
+
+@app.post("/api/auth/logout")
+def api_logout():
+    dewu_bridge.logout()
+    return {"ok": True, **dewu_bridge.auth_status()}
+
+
+@app.post("/api/auth/device/reset")
+def api_device_reset():
+    """Rotate the local device identity and mint a brand-new SK (logs out)."""
+    try:
+        return JSONResponse(dewu_bridge.reset_device(), status_code=200)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "msg": str(exc)}, status_code=500)
+
+
+def _dedupe_brands(items: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in items:
+        b = str(raw or "").strip()
+        if not b:
+            continue
+        key = b.casefold()
+        if key not in seen:
+            seen.add(key)
+            out.append(b)
+    return out
+
+
+@app.post("/api/brands/parse")
+async def api_brands_parse(text: str = Form(""), file: UploadFile | None = File(default=None)):
+    raw_items: list[str] = []
+    if text:
+        raw_items.extend(re.split(r"[\r\n,，;；]+", text))
+    if file is not None:
+        content = await file.read()
+        fname = (file.filename or "").lower()
+        if fname.endswith(".xlsx"):
+            import openpyxl
+            wb = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=True)
+            ws = wb.active
+            rows = list(ws.iter_rows(values_only=True))
+            col_idx = 0
+            if rows:
+                header = [str(c or "").strip().lower() for c in rows[0]]
+                for i, h in enumerate(header):
+                    if h in ("品牌", "brand", "brand_name"):
+                        col_idx = i
+                        rows = rows[1:]
+                        break
+            for r in rows:
+                if r and len(r) > col_idx and r[col_idx] is not None:
+                    raw_items.append(str(r[col_idx]))
+        elif fname.endswith(".csv"):
+            decoded = content.decode("utf-8-sig", errors="replace")
+            reader = csv.reader(io.StringIO(decoded))
+            rows = list(reader)
+            col_idx = 0
+            if rows:
+                header = [c.strip().lower() for c in rows[0]]
+                for i, h in enumerate(header):
+                    if h in ("品牌", "brand", "brand_name"):
+                        col_idx = i
+                        rows = rows[1:]
+                        break
+            for r in rows:
+                if r and len(r) > col_idx:
+                    raw_items.append(r[col_idx])
+        else:
+            decoded = content.decode("utf-8-sig", errors="replace")
+            raw_items.extend(re.split(r"[\r\n,，;；]+", decoded))
+    brands = _dedupe_brands(raw_items)
+    return {"ok": True, "brands": brands, "count": len(brands)}
+
+
+@app.post("/api/brands/categories")
+def api_brand_categories(req: BrandCatReq):
+    brand = req.brand.strip()
+    if not brand:
+        return JSONResponse({"ok": False, "msg": "品牌名称不能为空"}, status_code=400)
+    try:
+        res = dewu_bridge.search_brand_categories(brand)
+        return {"ok": True, **res}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "msg": str(exc)}, status_code=400)
+
+
+def _check_ctrl(task_id: str, sleep_sec: float = 0.0) -> bool:
+    """Handle pause/stop controls; returns True if task should stop."""
+    ctrl = _TASK_CONTROLS.get(task_id, {})
+    if ctrl.get("stop"):
+        db.update_task(task_id, status="stopped")
+        return True
+    while ctrl.get("pause") and not ctrl.get("stop"):
+        db.update_task(task_id, status="paused")
+        time.sleep(0.2)
+    if ctrl.get("stop"):
+        db.update_task(task_id, status="stopped")
+        return True
+    if sleep_sec > 0:
+        end = time.monotonic() + sleep_sec
+        while time.monotonic() < end:
+            if ctrl.get("stop"):
+                db.update_task(task_id, status="stopped")
+                return True
+            while ctrl.get("pause") and not ctrl.get("stop"):
+                db.update_task(task_id, status="paused")
+                time.sleep(0.2)
+            time.sleep(min(0.2, max(0.0, end - time.monotonic())))
+    return False
+
+
+def _run_task_worker(task_id: str, brands: list[str], categories: list[dict[str, Any]]) -> None:
+    cfg = db.get_settings()
+    custom_keywords = cfg.get("custom_keywords") or []
+    gap = float(cfg.get("request_gap_seconds") or 3.0)
+    max_pages = int(cfg.get("max_pages_per_query") or 2)
+    max_products = int(cfg.get("max_products_per_query") or 40)
+
+    cats = categories or [{"id": "all", "name": "全部分类", "param_key": ""}]
+    done_steps = 0
+    fetched = 0
+    filtered_custom = 0
+
+    try:
+        for brand in brands:
+            for cat in cats:
+                if _check_ctrl(task_id):
+                    return
+
+                cat_name = str(cat.get("name") or "全部分类")
+                db.update_task(task_id, status="running", current_brand=brand, current_category=cat_name)
+
+                collected_for_pair = 0
+                for page in range(max_pages):
+                    if _check_ctrl(task_id):
+                        return
+                    items = dewu_bridge.search_brand_page(brand, cat, page=page, limit=20)
+                    if not items:
+                        break
+                    for raw_item in items:
+                        if _check_ctrl(task_id):
+                            return
+                        spu_id = int(raw_item.get("spuId") or raw_item.get("spu_id") or 0)
+                        if not spu_id:
+                            continue
+                        is_cust, reason = dewu_bridge.is_custom_product(raw_item, custom_keywords)
+                        if is_cust:
+                            filtered_custom += 1
+                            db.upsert_product(task_id, {
+                                "spu_id": spu_id,
+                                "brand": brand,
+                                "category": cat_name,
+                                "title": str(raw_item.get("title") or raw_item.get("spuTitle") or ""),
+                                "article_number": str(raw_item.get("articleNumber") or ""),
+                                "image_url": str(raw_item.get("logoUrl") or ""),
+                                "is_custom": True,
+                                "custom_reason": reason,
+                                "raw": raw_item,
+                            })
+                            db.update_task(task_id, filtered_custom_count=filtered_custom)
+                            continue
+
+                        pricing = dewu_bridge.fetch_product_pricing(spu_id, raw_item, gap_seconds=gap)
+                        pricing.update({
+                            "brand": brand,
+                            "category": cat_name,
+                            "is_custom": False,
+                            "custom_reason": "",
+                            "raw": raw_item,
+                        })
+                        db.upsert_product(task_id, pricing)
+                        fetched += 1
+                        collected_for_pair += 1
+                        db.update_task(task_id, fetched_count=fetched)
+                        if collected_for_pair >= max_products:
+                            break
+                        if _check_ctrl(task_id, gap):
+                            return
+                    if collected_for_pair >= max_products:
+                        break
+                    if _check_ctrl(task_id, gap):
+                        return
+
+                done_steps += 1
+                db.update_task(task_id, done_steps=done_steps)
+
+        db.update_task(task_id, status="done", current_brand="", current_category="")
+    except Exception as exc:
+        db.update_task(task_id, status="failed", error_msg=str(exc))
+
+
+@app.post("/api/tasks/start")
+def api_task_start(req: TaskStartReq):
+    brands = _dedupe_brands(req.brands)
+    if not brands:
+        return JSONResponse({"ok": False, "msg": "请先输入或导入至少一个品牌"}, status_code=400)
+    if not dewu_bridge.auth_status()["logged_in"]:
+        return JSONResponse({"ok": False, "msg": "请先登录得物账号"}, status_code=401)
+    task_id = uuid.uuid4().hex[:12]
+    task = db.create_task(task_id, brands, req.categories)
+    with _LOCK:
+        _TASK_CONTROLS[task_id] = {"pause": False, "stop": False}
+    threading.Thread(
+        target=_run_task_worker,
+        args=(task_id, brands, req.categories),
+        daemon=True,
+    ).start()
+    return {"ok": True, "task": task}
+
+
+@app.get("/api/tasks/{task_id}")
+def api_task_status(task_id: str):
+    task = db.get_task(task_id)
+    if not task:
+        return JSONResponse({"ok": False, "msg": "任务不存在"}, status_code=404)
+    return {"ok": True, "task": task}
+
+
+@app.post("/api/tasks/{task_id}/pause")
+def api_task_pause(task_id: str):
+    if task_id in _TASK_CONTROLS:
+        _TASK_CONTROLS[task_id]["pause"] = True
+    db.update_task(task_id, status="paused")
+    return {"ok": True, "task": db.get_task(task_id)}
+
+
+@app.post("/api/tasks/{task_id}/resume")
+def api_task_resume(task_id: str):
+    if task_id in _TASK_CONTROLS:
+        _TASK_CONTROLS[task_id]["pause"] = False
+    db.update_task(task_id, status="running")
+    return {"ok": True, "task": db.get_task(task_id)}
+
+
+@app.post("/api/tasks/{task_id}/stop")
+def api_task_stop(task_id: str):
+    if task_id in _TASK_CONTROLS:
+        _TASK_CONTROLS[task_id]["stop"] = True
+    db.update_task(task_id, status="stopped")
+    return {"ok": True, "task": db.get_task(task_id)}
+
+
+@app.get("/api/products")
+def api_products(
+    task_id: str | None = None,
+    brand: str | None = None,
+    category: str | None = None,
+    include_custom: bool = False,
+    search: str | None = None,
+):
+    rows = db.query_products(
+        task_id=task_id,
+        brand=brand,
+        category=category,
+        include_custom=include_custom,
+        search=search,
+    )
+    return {"ok": True, "items": rows, "total": len(rows)}
+
+
+@app.get("/api/products/{spu_id}/buy-prices")
+def api_product_buy_prices(spu_id: int, sku_id: int = 0):
+    try:
+        res = dewu_bridge.fetch_buy_prices(spu_id, sku_id=sku_id)
+        return {"ok": True, **res}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "msg": str(exc)}, status_code=400)
+
+
+@app.get("/api/export")
+def api_export(
+    task_id: str | None = None,
+    fmt: str = Query("xlsx", pattern="^(xlsx|csv)$"),
+    include_custom: bool = False,
+):
+    rows = db.query_products(task_id=task_id, include_custom=include_custom)
+    headers = [
+        "SPU ID", "品牌", "分类", "商品标题", "货号",
+        "商品价格(发售价)", "出售价格", "最高在售价",
+        "普通发货价", "普通到手价", "闪电发货价", "闪电到手价",
+        "趋势均价", "趋势涨跌幅(%)", "趋势方向", "是否定制", "过滤原因", "图片URL",
+    ]
+    def _row_vals(r):
+        ch = r.get("channels") or {}
+        return [
+            r["spu_id"], r["brand"], r["category"], r["title"], r["article_number"],
+            r["product_price"], r["sale_price"], r["sale_price_max"],
+            ch.get("normal_price"), ch.get("normal_income"),
+            ch.get("lightning_price"), ch.get("lightning_income"),
+            r["trend_avg"], r["trend_change_pct"], r["trend_direction"],
+            "是" if r["is_custom"] else "否", r["custom_reason"], r["image_url"],
+        ]
+
+    if fmt == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(headers)
+        for r in rows:
+            writer.writerow(_row_vals(r))
+        data = buf.getvalue().encode("utf-8-sig")
+        return Response(
+            content=data,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="cprice_products.csv"'},
+        )
+
+    import openpyxl
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "CPrice商品核价"
+    ws.append(headers)
+    for r in rows:
+        ws.append(_row_vals(r))
+    bio = io.BytesIO()
+    wb.save(bio)
+    bio.seek(0)
+    return StreamingResponse(
+        bio,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="cprice_products.xlsx"'},
+    )
+
+
+@app.get("/api/image")
+def api_image_proxy(url: str = Query(...)):
+    """Proxy and disk-cache product images locally."""
+    if not url.startswith(("http://", "https://")):
+        return JSONResponse({"ok": False, "msg": "invalid url"}, status_code=400)
+    key = hashlib.sha1(url.encode("utf-8")).hexdigest()
+    target = image_cache_dir() / f"{key}.img"
+    if not target.is_file():
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "duapp/5.72.0(android;14)"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                target.write_bytes(resp.read())
+        except Exception:
+            return Response(status_code=404)
+    return FileResponse(target, media_type="image/jpeg")
+
+
+@app.get("/api/settings")
+def api_get_settings():
+    return {"ok": True, "settings": db.get_settings()}
+
+
+@app.post("/api/settings")
+def api_save_settings(req: SettingsReq):
+    saved = db.save_settings(req.model_dump(exclude_none=True))
+    return {"ok": True, "settings": saved}
+
+
+# ---------------------------------------------------------------------------
+# 全站选品找货（三大块：海外找货 / 国内找货 / 国内还价）
+# ---------------------------------------------------------------------------
+
+def _check_sourcing_ctrl(task_id: str, sleep_sec: float = 0.0) -> bool:
+    ctrl = _TASK_CONTROLS.get(task_id, {})
+    if ctrl.get("stop"):
+        db.update_sourcing_task(task_id, status="stopped")
+        return True
+    while ctrl.get("pause") and not ctrl.get("stop"):
+        db.update_sourcing_task(task_id, status="paused")
+        time.sleep(0.2)
+    if ctrl.get("stop"):
+        db.update_sourcing_task(task_id, status="stopped")
+        return True
+    if sleep_sec > 0:
+        end = time.monotonic() + sleep_sec
+        while time.monotonic() < end:
+            if ctrl.get("stop"):
+                db.update_sourcing_task(task_id, status="stopped")
+                return True
+            while ctrl.get("pause") and not ctrl.get("stop"):
+                db.update_sourcing_task(task_id, status="paused")
+                time.sleep(0.2)
+            time.sleep(min(0.2, max(0.0, end - time.monotonic())))
+    return False
+
+
+def _run_sourcing_worker(task_id: str, req: SourcingStartReq) -> None:
+    cfg = db.get_settings()
+    gap = float(cfg.get("request_gap_seconds") or 2.0)
+    custom_keywords = cfg.get("custom_keywords") or []
+
+    try:
+        candidates: list[dict[str, Any]] = []
+        pages = max(1, (req.max_spus + 19) // 20)
+        for page in range(pages):
+            if _check_sourcing_ctrl(task_id):
+                return
+            items = dewu_bridge.search_brand_page(req.keyword.strip(), None, page=page, limit=20)
+            if not items:
+                break
+            for it in items:
+                spu_id = int(it.get("spuId") or it.get("spu_id") or 0)
+                if not spu_id:
+                    continue
+                is_cust, _ = dewu_bridge.is_custom_product(it, custom_keywords)
+                if is_cust:
+                    continue
+                p_yuan = dewu_bridge._fen_to_yuan(it.get("minSalePrice") or it.get("price"))
+                if req.min_price is not None and p_yuan is not None and p_yuan < req.min_price:
+                    continue
+                if req.max_price is not None and p_yuan is not None and p_yuan > req.max_price:
+                    continue
+                candidates.append(it)
+                if len(candidates) >= req.max_spus:
+                    break
+            if len(candidates) >= req.max_spus:
+                break
+            if _check_sourcing_ctrl(task_id, gap * 0.5):
+                return
+
+        db.update_sourcing_task(task_id, total_spus=len(candidates))
+        done_spus = 0
+        found_rows = 0
+
+        for it in candidates:
+            if _check_sourcing_ctrl(task_id):
+                return
+            spu_id = int(it.get("spuId") or it.get("spu_id") or 0)
+            title = str(it.get("title") or it.get("spuTitle") or "")
+            db.update_sourcing_task(task_id, status="running", current_title=title[:40])
+
+            rows = sourcing.analyze_spu_sourcing(
+                spu_id,
+                it,
+                mode=req.mode,
+                max_skus=max(1, min(15, req.max_skus_per_spu)),
+                gap_seconds=gap,
+            )
+            for row in rows:
+                db.upsert_sourcing_item(task_id, row)
+                found_rows += 1
+            done_spus += 1
+            db.update_sourcing_task(task_id, done_spus=done_spus, found_rows=found_rows)
+            if _check_sourcing_ctrl(task_id, gap):
+                return
+
+        db.update_sourcing_task(task_id, status="done", current_title="")
+    except Exception as exc:
+        db.update_sourcing_task(task_id, status="failed", error_msg=str(exc))
+
+
+@app.post("/api/sourcing/start")
+def api_sourcing_start(req: SourcingStartReq):
+    kw = req.keyword.strip()
+    if not kw:
+        return JSONResponse({"ok": False, "msg": "请输入搜索关键词或品牌（如：始祖鸟 外套）"}, status_code=400)
+    if not dewu_bridge.auth_status()["logged_in"]:
+        return JSONResponse({"ok": False, "msg": "请先登录得物账号"}, status_code=401)
+    task_id = "src_" + uuid.uuid4().hex[:10]
+    task = db.create_sourcing_task(task_id, req.mode, kw, total_spus=req.max_spus)
+    with _LOCK:
+        _TASK_CONTROLS[task_id] = {"pause": False, "stop": False}
+    threading.Thread(target=_run_sourcing_worker, args=(task_id, req), daemon=True).start()
+    return {"ok": True, "task": task}
+
+
+@app.get("/api/sourcing/tasks/{task_id}")
+def api_sourcing_task_status(task_id: str):
+    task = db.get_sourcing_task(task_id)
+    if not task:
+        return JSONResponse({"ok": False, "msg": "找货任务不存在"}, status_code=404)
+    return {"ok": True, "task": task}
+
+
+@app.post("/api/sourcing/tasks/{task_id}/pause")
+def api_sourcing_pause(task_id: str):
+    if task_id in _TASK_CONTROLS:
+        _TASK_CONTROLS[task_id]["pause"] = True
+    db.update_sourcing_task(task_id, status="paused")
+    return {"ok": True, "task": db.get_sourcing_task(task_id)}
+
+
+@app.post("/api/sourcing/tasks/{task_id}/resume")
+def api_sourcing_resume(task_id: str):
+    if task_id in _TASK_CONTROLS:
+        _TASK_CONTROLS[task_id]["pause"] = False
+    db.update_sourcing_task(task_id, status="running")
+    return {"ok": True, "task": db.get_sourcing_task(task_id)}
+
+
+@app.post("/api/sourcing/tasks/{task_id}/stop")
+def api_sourcing_stop(task_id: str):
+    if task_id in _TASK_CONTROLS:
+        _TASK_CONTROLS[task_id]["stop"] = True
+    db.update_sourcing_task(task_id, status="stopped")
+    return {"ok": True, "task": db.get_sourcing_task(task_id)}
+
+
+@app.get("/api/sourcing/items")
+def api_sourcing_items(task_id: str | None = None):
+    items = db.query_sourcing_items(task_id=task_id)
+    return {"ok": True, "items": items, "total": len(items)}
+
+
+@app.get("/api/sourcing/sold-history")
+def api_sourcing_sold_history(spu_id: int, limit: int = 100):
+    """Raw 近N件成交明细 + 价格趋势 for the "查看" detail modal."""
+    try:
+        return {"ok": True, **sourcing.fetch_sold_history_detail(int(spu_id), limit=max(1, min(int(limit), 100)))}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "msg": str(exc)}, status_code=502)
+
+
+@app.post("/api/sourcing/items/refresh-history")
+def api_sourcing_refresh_history(task_id: str | None = None, spu_id: int | None = None):
+    """Backfill 近100件销量 / 历史价格 for existing rows.
+
+    - no params: refresh all stored sourcing rows (most recent 1000)
+    - task_id: refresh one task's rows
+    - spu_id: refresh one SPU (optionally within a task)
+    """
+    rows = db.query_sourcing_items(task_id=task_id, spu_id=spu_id)
+    if not rows:
+        return JSONResponse({"ok": False, "msg": "没有可补全的找货记录"}, status_code=404)
+    cfg = db.get_settings()
+    gap = float(cfg.get("request_gap_seconds") or 2.0)
+    try:
+        stat = sourcing.refresh_history_for_rows(rows, gap_seconds=min(gap, 1.0))
+    except Exception as exc:
+        return JSONResponse({"ok": False, "msg": str(exc)}, status_code=500)
+    for row in rows:
+        db.upsert_sourcing_item(row["task_id"], row)
+    return {"ok": True, **stat, "items": rows}
+
+
+@app.get("/api/sourcing/export")
+def api_sourcing_export(task_id: str | None = None):
+    import openpyxl
+
+    rows = db.query_sourcing_items(task_id=task_id)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "全站找货结果"
+    ws.append([
+        "SPU ID", "SKU ID", "尺码/规格", "商品标题", "货号", "辅助货号", "模式",
+        "海外渠道/地区", "海外最低价", "海外次低价", "海外第3名", "海外库存",
+        "国内普通价", "国内普通到手", "国内闪电价", "国内闪电到手", "国内立即变现到手",
+        "国内第1/2/3名", "国内库存", "售完涨价", "预计价差", "利润率(%)",
+        "闪普价差", "尺码凹陷价差", "近100件耗时(h)", "近100件文案",
+        "历史最高价", "历史均价", "近30天最低", "近180天最低",
+        "还价推荐价", "预计匹配小时数", "24h匹配成功", "还价预估", "机会标签",
+    ])
+    for r in rows:
+        dom_ranks = "/".join(str(x) for x in (r.get("dom_buy_1st"), r.get("dom_buy_2nd"), r.get("dom_buy_3rd")) if x)
+        ws.append([
+            r.get("spu_id"), r.get("sku_id"), r.get("size"), r.get("title"), r.get("article_number"),
+            " | ".join(r.get("article_numbers") or []), r.get("mode"),
+            ",".join(r.get("overseas_regions") or []), r.get("overseas_price"), r.get("overseas_2nd"), r.get("overseas_3rd"), r.get("overseas_stock"),
+            r.get("dom_normal_price"), r.get("dom_normal_income"), r.get("dom_lightning_price"), r.get("dom_lightning_income"), r.get("dom_instant_income"),
+            dom_ranks, r.get("domestic_stock"), r.get("next_price_jump"), r.get("spread"), r.get("profit_pct"),
+            r.get("lightning_normal_gap"), r.get("size_dip_gap"), r.get("sold_100_hours"), r.get("sold_100_text"),
+            r.get("hist_max"), r.get("hist_avg"), "是" if r.get("is_30d_low") else "否", "是" if r.get("is_180d_low") else "否",
+            r.get("bargain_suggest"), r.get("match_hours"), "是" if r.get("is_24h_match") else "否", r.get("bargain_estimate"),
+            " | ".join(r.get("signals") or []),
+        ])
+    bio = io.BytesIO()
+    wb.save(bio)
+    bio.seek(0)
+    return StreamingResponse(
+        bio,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="cprice_sourcing.xlsx"'},
+    )
+
+
+_DIST = frontend_dist_dir()
+if (_DIST / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=str(_DIST / "assets")), name="assets")
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    idx = _DIST / "index.html"
+    if idx.is_file():
+        return HTMLResponse(idx.read_text(encoding="utf-8"))
+    return HTMLResponse("<h3>CPrice frontend not built yet. Run npm run build in frontend/.</h3>", status_code=503)

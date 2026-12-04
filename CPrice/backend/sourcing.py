@@ -1,0 +1,625 @@
+"""全站选品找货引擎（三大块：海外找货 / 国内找货 / 国内还价）。
+
+复用 5.72.0/code/dewu572 接口：
+- search              : 全站关键词/品牌搜索
+- sku_selector        : 尺码/规格列表
+- buy_layer_multi     : 海外/国内渠道价格、剩余库存(限购/仅剩N件)、第1/2/3件价格排位明细、售完涨价
+- sale_center_info    : 卖家普通/闪电/立即变现标价
+- income_info         : 卖家普通/闪电/立即变现到手价
+- last_sold_list      : 近100件销售时长、历史最高/最低/均价、近30天/180天最低价判定
+- query_sku_price_list: 国内还价推荐出价 + 「24小时内匹配成功」判定
+"""
+from __future__ import annotations
+
+import re
+import time
+from typing import Any
+
+from . import dewu_bridge
+
+OVERSEAS_REGIONS = [
+    ("欧洲", ("欧洲", "欧直", "意大利", "法国", "英国", "德国")),
+    ("香港", ("香港", "港直")),
+    ("韩国", ("韩国", "韩直")),
+    ("日本", ("日本", "日直")),
+    ("加拿大", ("加拿大",)),
+    ("美国", ("美国", "美直")),
+    ("保税直发", ("保税",)),
+    ("全球购", ("全球购", "海外", "直邮", "跨境")),
+]
+
+DOMESTIC_KEYWORDS = ("闪电", "普通", "极速", "现货", "顺丰", "国内", "品牌专供", "95分")
+
+
+def detect_overseas_region(channel_name: str, trade_type: Any = None) -> str:
+    """Return overseas region tag if channel is overseas/bonded, else ''."""
+    text = str(channel_name or "")
+    for region, kws in OVERSEAS_REGIONS:
+        if any(k in text for k in kws):
+            return region
+    if trade_type in (1, 3):
+        return "全球购"
+    return ""
+
+
+def parse_time_ago_hours(text: str) -> float | None:
+    """Parse Dewu relative/absolute time string into hours ago.
+
+    Supports '18小时前' / '254天前' / '30分钟前' and absolute
+    '2026-12-03 17:33:53.000' (server local time, Asia/Shanghai).
+    """
+    from datetime import datetime
+
+    s = str(text or "").strip()
+    if not s:
+        return None
+    if "刚刚" in s or "秒前" in s:
+        return 0.05
+    # Absolute timestamp fallback (createTime), interpreted as Asia/Shanghai.
+    m_abs = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2}):(\d{2})", s)
+    if m_abs:
+        try:
+            dt = datetime(*map(int, m_abs.groups()))
+            hours = (datetime.now() - dt).total_seconds() / 3600.0
+            return max(0.0, round(hours, 2))
+        except Exception:
+            return None
+    m = re.search(r"(\d+(?:\.\d+)?)\s*分钟前", s)
+    if m:
+        return round(float(m.group(1)) / 60.0, 2)
+    m = re.search(r"(\d+(?:\.\d+)?)\s*小时前", s)
+    if m:
+        return round(float(m.group(1)), 2)
+    m = re.search(r"(\d+(?:\.\d+)?)\s*天前", s)
+    if m:
+        return round(float(m.group(1)) * 24.0, 2)
+    m = re.search(r"(\d+(?:\.\d+)?)\s*个月前", s)
+    if m:
+        return round(float(m.group(1)) * 30.0 * 24.0, 2)
+    return None
+
+
+def summarize_sold_history(sold_data: dict[str, Any] | None) -> dict[str, Any]:
+    """Summarize ``last-sold-list`` response into velocity + history metrics.
+
+    Returns:
+        sold_count / sold_100_text / sold_100_hours: 最近 N 条成交的速度；
+        hist_max / hist_min / hist_avg: 近 180 天日级成交均价的高/低/均值；
+        low_30d / low_180d: 近 30/180 天最低日均价。
+    """
+    data = sold_data if isinstance(sold_data, dict) else {}
+    sold_list = [r for r in (data.get("list") or []) if isinstance(r, dict)]
+    sold_count = len(sold_list)
+    sold_100_text = ""
+    sold_100_hours = None
+    if sold_list:
+        last = sold_list[-1]
+        sold_100_text = str(
+            last.get("formatTime")
+            or last.get("soldTime")
+            or last.get("createTime")
+            or ""
+        )
+        sold_100_hours = parse_time_ago_hours(sold_100_text)
+
+    hist_prices: list[float] = []
+    for row in sold_list:
+        p = dewu_bridge._fen_to_yuan(row.get("price"))
+        if p is not None:
+            hist_prices.append(p)
+
+    # 官方日级价格趋势（priceTrendPointList 最多 365 天，avgPrice 单位分）。
+    pt_list = (
+        data.get("priceTrendPointList")
+        or data.get("simplifiedPriceTrendPoints")
+        or data.get("latestTabPointList")
+        or []
+    )
+    pt_list = [row for row in pt_list if isinstance(row, dict)][-180:]
+    trend_30d_prices: list[float] = []
+    trend_180d_prices: list[float] = []
+    for idx, row in enumerate(pt_list):
+        p = dewu_bridge._fen_to_yuan(row.get("avgPrice") or row.get("price"))
+        if p is None:
+            continue
+        trend_180d_prices.append(p)
+        if idx >= max(0, len(pt_list) - 30):
+            trend_30d_prices.append(p)
+
+    hist_base = trend_180d_prices or hist_prices
+    return {
+        "sold_count": sold_count,
+        "sold_100_text": sold_100_text,
+        "sold_100_hours": sold_100_hours,
+        "hist_max": max(hist_base) if hist_base else None,
+        "hist_min": min(hist_base) if hist_base else None,
+        "hist_avg": round(sum(hist_base) / len(hist_base), 2) if hist_base else None,
+        "low_30d": min(trend_30d_prices) if trend_30d_prices else (min(hist_base) if hist_base else None),
+        "low_180d": min(trend_180d_prices) if trend_180d_prices else (min(hist_base) if hist_base else None),
+    }
+
+
+def parse_stock_limit(toast: str, num: Any, details_len: int, requested: int) -> int | None:
+    """Extract remaining inventory count from buy_layer_multi toast / num / details."""
+    t = str(toast or "")
+    m = re.search(r"(?:仅剩|只剩|限购|最多购买|仅支持)\s*(\d+)\s*件", t)
+    if m:
+        return int(m.group(1))
+    if isinstance(num, int) and 0 <= num < requested:
+        return num
+    if details_len > 0 and details_len < requested:
+        return details_len
+    return None
+
+
+def parse_bargain_estimate(sku_price_item: dict[str, Any]) -> dict[str, Any]:
+    """Parse 24h match estimate and suggested bargain price from querySkuPriceList."""
+    guide = sku_price_item.get("suggestPriceGuideInfoDTO") or {}
+    descs = guide.get("specialPriceDescribes") or []
+    adopted = next((x for x in descs if isinstance(x, dict) and x.get("guideType") == 2), {})
+    text = str(adopted.get("specialPriceDescribe") or "")
+    if not text:
+        text = next(
+            (str(x.get("specialPriceDescribe") or "") for x in descs
+             if isinstance(x, dict) and "匹配成功" in str(x.get("specialPriceDescribe") or "")),
+            "",
+        )
+    suggest_yuan = dewu_bridge._fen_to_yuan(guide.get("suggestPrice"))
+    if suggest_yuan is None:
+        tiers = (sku_price_item.get("suggestPriceInfo") or {}).get("skuSuggestPriceList") or []
+        if tiers and isinstance(tiers[0], dict):
+            suggest_yuan = dewu_bridge._fen_to_yuan(tiers[0].get("price"))
+
+    # "预计24小时匹配成功" / "X小时内匹配成功" / "24小时内..."
+    match_hours = None
+    m = re.search(r"(\d+)\s*小时内?匹配", text)
+    if m:
+        match_hours = int(m.group(1))
+    elif "24小时内" in text and "匹配" in text:
+        match_hours = 24
+    is_24h = bool(match_hours is not None and match_hours <= 24)
+
+    return {
+        "suggest_price": suggest_yuan,
+        "max_buyer_price": dewu_bridge._fen_to_yuan(sku_price_item.get("maxBuyerPrice")),
+        "min_bid_price": dewu_bridge._fen_to_yuan(sku_price_item.get("minBidPrice")),
+        "estimate_text": text,
+        "is_24h_match": is_24h,
+        "match_hours": match_hours,
+    }
+
+
+def _ref_buy_price(row: dict[str, Any]) -> float | None:
+    """Current buy-side reference price used for 30d/180d low-price signals."""
+    mode = row.get("mode")
+    if mode == "overseas":
+        return row.get("overseas_price") or row.get("dom_buy_1st")
+    if mode == "bargain":
+        return row.get("bargain_suggest") or row.get("dom_buy_1st")
+    return row.get("dom_normal_price") or row.get("dom_buy_1st")
+
+
+def apply_history_to_row(row: dict[str, Any], hist: dict[str, Any]) -> None:
+    """Merge sold/history metrics into an existing sourcing row and refresh low-price tags."""
+    for key in ("sold_count", "sold_100_text", "sold_100_hours",
+                "hist_max", "hist_min", "hist_avg", "low_30d", "low_180d"):
+        row[key] = hist.get(key)
+
+    ref_buy = _ref_buy_price(row)
+    low_30d = hist.get("low_30d")
+    low_180d = hist.get("low_180d")
+    row["is_30d_low"] = bool(ref_buy is not None and low_30d is not None and ref_buy <= low_30d * 1.01)
+    row["is_180d_low"] = bool(ref_buy is not None and low_180d is not None and ref_buy <= low_180d * 1.01)
+
+    tags = [t for t in (row.get("signals") or []) if t not in ("近30天最低", "近180天最低")]
+    if row["is_180d_low"]:
+        tags.insert(0, "近180天最低")
+    elif row["is_30d_low"]:
+        tags.insert(0, "近30天最低")
+    row["signals"] = tags
+
+
+def fetch_sold_history_detail(spu_id: int, limit: int = 100, history_day: int = 180) -> dict[str, Any]:
+    """Fetch the raw 近N件成交明细 + 价格趋势 for one SPU (for the detail modal)."""
+    from dewu572 import api
+
+    sess = dewu_bridge.get_session()
+    resp = dewu_bridge._unwrap(api.last_sold_list(sess, spu_id, limit=limit, history_day=history_day))
+    data = resp.get("data") or {}
+    summary = summarize_sold_history(data)
+
+    records: list[dict[str, Any]] = []
+    for idx, row in enumerate(data.get("list") or [], 1):
+        if not isinstance(row, dict):
+            continue
+        time_text = str(row.get("formatTime") or "")
+        create_time = str(row.get("createTime") or "")
+        records.append({
+            "idx": idx,
+            "price": dewu_bridge._fen_to_yuan(row.get("price")),
+            "size": str(row.get("propertiesValues") or ""),
+            "time_text": time_text,
+            "create_time": create_time,
+            "hours": parse_time_ago_hours(time_text) or parse_time_ago_hours(create_time),
+            "order_type": str(row.get("orderSubTypeName") or ""),
+            "user": str(row.get("userName") or ""),
+            "avatar": str(row.get("avatar") or ""),
+            "sku_id": row.get("skuId"),
+        })
+
+    trend: list[dict[str, Any]] = []
+    pts = (
+        data.get("priceTrendPointList")
+        or data.get("simplifiedPriceTrendPoints")
+        or data.get("latestTabPointList")
+        or []
+    )
+    for row in pts:
+        if not isinstance(row, dict):
+            continue
+        p = dewu_bridge._fen_to_yuan(row.get("avgPrice") or row.get("price"))
+        if p is None:
+            continue
+        trend.append({"time": row.get("time"), "full_time": row.get("fullTime"), "price": p})
+
+    return {"spu_id": spu_id, **summary, "records": records, "trend": trend[-180:]}
+
+
+def apply_bargain_to_row(row: dict[str, Any], info: dict[str, Any]) -> None:
+    """Merge bargain suggestion/match info into an existing row and refresh tags."""
+    row["bargain_suggest"] = info.get("suggest_price")
+    row["bargain_estimate"] = info.get("estimate_text")
+    for key in ("is_24h_match", "match_hours", "max_buyer_price", "min_bid_price"):
+        row[key] = info.get(key)
+    tags = [t for t in (row.get("signals") or []) if t != "24h内匹配成功"]
+    if info.get("is_24h_match"):
+        tags.append("24h内匹配成功")
+    row["signals"] = tags
+
+
+def refresh_history_for_rows(rows: list[dict[str, Any]], gap_seconds: float = 1.0) -> dict[str, Any]:
+    """Backfill sold/history metrics + bargain info for existing rows."""
+    from dewu572 import api
+
+    sess = dewu_bridge.get_session()
+    cache: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        spu_id = int(row.get("spu_id") or 0)
+        if not spu_id:
+            continue
+        if spu_id not in cache:
+            time.sleep(max(0.2, gap_seconds * 0.25))
+            resp = dewu_bridge._unwrap(api.last_sold_list(sess, spu_id, limit=100, history_day=180))
+            cache[spu_id] = summarize_sold_history(resp.get("data") or {})
+        apply_history_to_row(row, cache[spu_id])
+
+    # Bargain backfill (one request per unique SKU missing it).
+    bargain_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
+    for row in rows:
+        spu_id = int(row.get("spu_id") or 0)
+        sid = int(row.get("sku_id") or 0)
+        if not spu_id or not sid or row.get("bargain_suggest") is not None:
+            continue
+        key = (spu_id, sid)
+        if key not in bargain_cache:
+            time.sleep(max(0.2, gap_seconds * 0.25))
+            try:
+                q_resp = dewu_bridge._unwrap(api.query_sku_price_list(sess, spu_id, sid))
+                q_list = ((q_resp.get("data") or {}).get("skuPriceList") or [])
+                hit = next((x for x in q_list if isinstance(x, dict) and int(x.get("skuId") or 0) == sid),
+                           q_list[0] if q_list else None)
+                bargain_cache[key] = parse_bargain_estimate(hit) if isinstance(hit, dict) else None
+            except Exception:
+                bargain_cache[key] = None
+        if bargain_cache[key]:
+            apply_bargain_to_row(row, bargain_cache[key])
+
+    # Article numbers backfill (one detail_v5 per unique SPU).
+    art_cache: dict[int, dict[str, Any] | None] = {}
+    for row in rows:
+        spu_id = int(row.get("spu_id") or 0)
+        if not spu_id or "article_numbers" in row:
+            continue
+        if spu_id not in art_cache:
+            time.sleep(max(0.2, gap_seconds * 0.25))
+            try:
+                det = dewu_bridge._unwrap(api.detail_v5(sess, spu_id))
+                dd = (det.get("data") or {}).get("detail") or {}
+                art_cache[spu_id] = {
+                    "article_number": str(dd.get("articleNumber") or ""),
+                    "article_numbers": [str(x) for x in (dd.get("articleNumbers") or []) if x],
+                }
+            except Exception:
+                art_cache[spu_id] = None
+        info = art_cache[spu_id]
+        if info:
+            if info["article_number"]:
+                row["article_number"] = info["article_number"]
+            row["article_numbers"] = info["article_numbers"]
+    return {"updated": len(rows), "spus": len(cache),
+            "bargain_skus": sum(1 for v in bargain_cache.values() if v)}
+
+
+def _extract_tier_prices(channel: dict[str, Any], md_channels: list[dict[str, Any]]) -> list[float]:
+    """Extract ranked unit prices (1st, 2nd, 3rd...) for a channel."""
+    prices: list[float] = []
+    details = channel.get("details") or []
+    for d in details:
+        if isinstance(d, dict):
+            p = dewu_bridge._fen_to_yuan(d.get("price") or d.get("unitPrice"))
+            if p is not None:
+                prices.append(p)
+    if not prices:
+        cname = str(channel.get("tradeDesc") or "")
+        for ci in md_channels:
+            if not isinstance(ci, dict):
+                continue
+            if cname and str(ci.get("tradeDesc") or "") == cname:
+                for pd in (ci.get("priceDetails") or []):
+                    if isinstance(pd, dict) and str(pd.get("text") or "").startswith("第"):
+                        p = dewu_bridge._fen_to_yuan(pd.get("price"))
+                        if p is not None:
+                            prices.append(p)
+                break
+    if not prices:
+        p = dewu_bridge._fen_to_yuan(channel.get("price"))
+        if p is not None:
+            prices.append(p)
+    return sorted(prices)
+
+
+def analyze_spu_sourcing(
+    spu_id: int,
+    search_item: dict[str, Any],
+    *,
+    mode: str = "overseas",
+    max_skus: int = 5,
+    gap_seconds: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Analyze a single SPU across its top SKUs for Overseas / Domestic / Bargain sourcing."""
+    from dewu572 import api
+
+    sess = dewu_bridge.get_session()
+    title = str(search_item.get("title") or search_item.get("spuTitle") or "")
+    image_url = str(search_item.get("logoUrl") or "")
+    article_number = str(search_item.get("articleNumber") or "")
+
+    # 1) Seller channels & income (普通发货 / 闪电发货 / 立即变现)
+    seller_ch = dewu_bridge._extract_channels(sess, spu_id, gap_seconds)
+    article_number = article_number or seller_ch.get("article_number") or ""
+    sku_table_map = {int(s["sku_id"]): s for s in (seller_ch.get("sku_table") or [])}
+
+    # 1.5) 商品详情：主货号 articleNumber + 辅助货号 articleNumbers
+    article_numbers: list[str] = []
+    time.sleep(max(0.2, gap_seconds * 0.25))
+    try:
+        det = dewu_bridge._unwrap(api.detail_v5(sess, spu_id))
+        dd = (det.get("data") or {}).get("detail") or {}
+        article_number = str(dd.get("articleNumber") or article_number)
+        article_numbers = [str(x) for x in (dd.get("articleNumbers") or []) if x]
+    except Exception:
+        pass
+
+    # 2) Buyer SKU list
+    skus: list[dict[str, Any]] = []
+    seen_sids: set[int] = set()
+    try:
+        sel = dewu_bridge._unwrap(api.sku_selector(sess, spu_id, scene="BUY"))
+        if str(sel.get("code")) == "200":
+            for s in ((sel.get("data") or {}).get("skuList") or []):
+                if not isinstance(s, dict) or not s.get("skuId"):
+                    continue
+                sid = int(s["skuId"])
+                if sid in seen_sids:
+                    continue
+                seen_sids.add(sid)
+                pv_parts = [
+                    str(s.get(k) or "").strip()
+                    for k in ("pvFirstStart", "pvSecondStart", "pvThirdStart", "skuProp", "size")
+                    if str(s.get(k) or "").strip()
+                ]
+                skus.append({"sku_id": sid, "size": " / ".join(dict.fromkeys(pv_parts)) or str(sid)})
+    except Exception:
+        pass
+
+    if not skus:
+        for sid, row in sku_table_map.items():
+            skus.append({"sku_id": sid, "size": row.get("size") or str(sid)})
+
+    # 3) Sales velocity (last 100 sold records) & historical high / low / avg / 30d / 180d low
+    time.sleep(max(0.2, gap_seconds * 0.25))
+    sold_resp = dewu_bridge._unwrap(api.last_sold_list(sess, spu_id, limit=100, history_day=180))
+    hist = summarize_sold_history((sold_resp.get("data") or {}) if isinstance(sold_resp, dict) else {})
+    sold_count = hist["sold_count"]
+    sold_100_hours = hist["sold_100_hours"]
+    sold_100_text = hist["sold_100_text"]
+    hist_max = hist["hist_max"]
+    hist_min = hist["hist_min"]
+    hist_avg = hist["hist_avg"]
+    low_30d = hist["low_30d"]
+    low_180d = hist["low_180d"]
+
+    # Compute peer size median price for size-dip detection (第二大块情况3)
+    all_normal_prices = [r["normal_price"] for r in sku_table_map.values() if r.get("normal_price")]
+    peer_median = sorted(all_normal_prices)[len(all_normal_prices) // 2] if len(all_normal_prices) >= 3 else None
+
+    results: list[dict[str, Any]] = []
+    for sku in skus[:max_skus]:
+        sid = sku["sku_id"]
+        size = sku["size"]
+        srow = sku_table_map.get(sid, {})
+        dom_normal_price = srow.get("normal_price")
+        dom_normal_income = srow.get("normal_income")
+        dom_lightning_price = srow.get("lightning_price")
+        dom_lightning_income = srow.get("lightning_income")
+        dom_instant_income = srow.get("instant_income")
+
+        # 4) buy_layer_multi(num=5) for overseas & domestic buyer prices, stock, and 1st/2nd/3rd ranks
+        time.sleep(max(0.2, gap_seconds * 0.25))
+        requested_qty = 5
+        multi_resp = dewu_bridge._unwrap(api.buy_layer_multi(sess, sid, spu_id, num=requested_qty))
+        mdata = (multi_resp.get("data") or {}) if isinstance(multi_resp, dict) else {}
+        toast = str(mdata.get("toast") or "")
+        md_channels = (mdata.get("multiDetail") or {}).get("channelInfos") or []
+
+        overseas_regions: list[str] = []
+        overseas_ranks: list[float] = []
+        overseas_stock: int | None = None
+        overseas_channel_name = ""
+
+        domestic_ranks: list[float] = []
+        domestic_stock: int | None = None
+
+        for ch in (mdata.get("tradeChannelInfoList") or []):
+            if not isinstance(ch, dict):
+                continue
+            details = ch.get("details") or []
+            cname = str(
+                ch.get("tradeDesc")
+                or (details[0].get("channelName") if details and isinstance(details[0], dict) else "")
+                or ""
+            )
+            tt = ch.get("tradeType")
+            region = detect_overseas_region(cname, tt)
+            tiers = _extract_tier_prices(ch, md_channels)
+            ch_stock = parse_stock_limit(toast, mdata.get("num"), len(details), requested_qty)
+
+            if region:
+                if region not in overseas_regions:
+                    overseas_regions.append(region)
+                if tiers and (not overseas_ranks or tiers[0] < overseas_ranks[0]):
+                    overseas_ranks = tiers
+                    overseas_channel_name = cname or region
+                    overseas_stock = ch_stock
+            else:
+                if tiers and (not domestic_ranks or tiers[0] < domestic_ranks[0]):
+                    domestic_ranks = tiers
+                    domestic_stock = ch_stock
+
+        overseas_price = overseas_ranks[0] if overseas_ranks else None
+        overseas_2nd = overseas_ranks[1] if len(overseas_ranks) >= 2 else None
+        overseas_3rd = overseas_ranks[2] if len(overseas_ranks) >= 3 else None
+
+        dom_buy_1st = domestic_ranks[0] if domestic_ranks else (dom_lightning_price or dom_normal_price)
+        dom_buy_2nd = domestic_ranks[1] if len(domestic_ranks) >= 2 else None
+        dom_buy_3rd = domestic_ranks[2] if len(domestic_ranks) >= 3 else None
+
+        # Price jump after selling out 1st item ("卖完还要涨X元")
+        next_price_jump = None
+        if overseas_price is not None and overseas_2nd is not None:
+            next_price_jump = round(overseas_2nd - overseas_price, 2)
+        elif dom_buy_1st is not None and dom_buy_2nd is not None:
+            next_price_jump = round(dom_buy_2nd - dom_buy_1st, 2)
+
+        # 5) Bargain querySkuPriceList — 推荐还价 + 预计匹配耗时（所有模式都获取）
+        bargain_info = {"suggest_price": None, "max_buyer_price": None, "min_bid_price": None,
+                        "estimate_text": "", "is_24h_match": False, "match_hours": None}
+        time.sleep(max(0.2, gap_seconds * 0.25))
+        try:
+            q_resp = dewu_bridge._unwrap(api.query_sku_price_list(sess, spu_id, sid))
+            q_list = ((q_resp.get("data") or {}).get("skuPriceList") or [])
+            hit = next((x for x in q_list if isinstance(x, dict) and int(x.get("skuId") or 0) == sid), q_list[0] if q_list else None)
+            if isinstance(hit, dict):
+                bargain_info = parse_bargain_estimate(hit)
+        except Exception:
+            pass
+
+        # 6) Calculate spreads, profit rate, and opportunity tags
+        best_dom_income = max(
+            [x for x in (dom_lightning_income, dom_normal_income, dom_instant_income) if x is not None],
+            default=None,
+        )
+        # Active buy price depending on mode
+        if mode == "overseas":
+            buy_cost = overseas_price
+        elif mode == "bargain":
+            buy_cost = bargain_info["suggest_price"]
+        else:
+            buy_cost = dom_normal_price or dom_buy_1st
+
+        spread = None
+        profit_pct = None
+        if buy_cost and best_dom_income:
+            spread = round(best_dom_income - buy_cost, 2)
+            profit_pct = round(spread / buy_cost * 100.0, 2)
+
+        lightning_normal_gap = None
+        if dom_lightning_price and dom_normal_price:
+            lightning_normal_gap = round(dom_lightning_price - dom_normal_price, 2)
+
+        size_dip_gap = None
+        if peer_median and dom_normal_price and dom_normal_price < peer_median:
+            size_dip_gap = round(peer_median - dom_normal_price, 2)
+
+        # Low-price signals (近30天最低 / 近180天最低)
+        ref_buy = buy_cost or dom_buy_1st
+        is_30d_low = bool(ref_buy is not None and low_30d is not None and ref_buy <= low_30d * 1.01)
+        is_180d_low = bool(ref_buy is not None and low_180d is not None and ref_buy <= low_180d * 1.01)
+
+        signals: list[str] = []
+        if is_180d_low:
+            signals.append("近180天最低")
+        elif is_30d_low:
+            signals.append("近30天最低")
+        if bargain_info["is_24h_match"]:
+            signals.append("24h内匹配成功")
+        if domestic_stock is not None and domestic_stock <= 1:
+            signals.append("国内库存断层(≤1件)")
+        elif domestic_stock is not None and domestic_stock <= 3:
+            signals.append(f"国内少库存({domestic_stock}件)")
+        if overseas_stock is not None and overseas_stock <= 3:
+            signals.append(f"海外少库存({overseas_stock}件)")
+        if lightning_normal_gap and lightning_normal_gap >= 100:
+            signals.append(f"闪普价差¥{lightning_normal_gap:.0f}")
+        if size_dip_gap and size_dip_gap >= 100:
+            signals.append(f"尺码凹陷-¥{size_dip_gap:.0f}")
+        if next_price_jump and next_price_jump >= 50:
+            signals.append(f"售完涨¥{next_price_jump:.0f}")
+
+        results.append({
+            "spu_id": spu_id,
+            "sku_id": sid,
+            "size": size,
+            "title": title,
+            "article_number": article_number,
+            "article_numbers": article_numbers,
+            "image_url": image_url,
+            "mode": mode,
+            "overseas_regions": overseas_regions,
+            "overseas_channel": overseas_channel_name,
+            "overseas_price": overseas_price,
+            "overseas_2nd": overseas_2nd,
+            "overseas_3rd": overseas_3rd,
+            "overseas_stock": overseas_stock,
+            "dom_normal_price": dom_normal_price,
+            "dom_normal_income": dom_normal_income,
+            "dom_lightning_price": dom_lightning_price,
+            "dom_lightning_income": dom_lightning_income,
+            "dom_instant_income": dom_instant_income,
+            "dom_buy_1st": dom_buy_1st,
+            "dom_buy_2nd": dom_buy_2nd,
+            "dom_buy_3rd": dom_buy_3rd,
+            "domestic_stock": domestic_stock,
+            "next_price_jump": next_price_jump,
+            "spread": spread,
+            "profit_pct": profit_pct,
+            "lightning_normal_gap": lightning_normal_gap,
+            "size_dip_gap": size_dip_gap,
+            "sold_count": sold_count,
+            "sold_100_hours": sold_100_hours,
+            "sold_100_text": sold_100_text,
+            "hist_max": hist_max,
+            "hist_min": hist_min,
+            "hist_avg": hist_avg,
+            "is_30d_low": is_30d_low,
+            "is_180d_low": is_180d_low,
+            "bargain_suggest": bargain_info["suggest_price"],
+            "bargain_estimate": bargain_info["estimate_text"],
+            "is_24h_match": bargain_info["is_24h_match"],
+            "match_hours": bargain_info["match_hours"],
+            "max_buyer_price": bargain_info["max_buyer_price"],
+            "min_bid_price": bargain_info["min_bid_price"],
+            "signals": signals,
+        })
+
+    return results
