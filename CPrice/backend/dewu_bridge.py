@@ -151,7 +151,12 @@ def reset_device() -> dict[str, Any]:
     if phone:
         state["phone"] = phone
     login572.save_state(str(sf), state)
-    return {"ok": True, "msg": "已生成全新的设备身份与 SK，请重新登录", **auth_status()}
+    status = auth_status()
+    if status.get("device_sk_source") == "mint":
+        msg = "已生成全新的设备身份与 SK，请重新登录"
+    else:
+        msg = "设备身份已重建，但新 SK 铸造失败，已使用内置 SK，请检查网络后重试"
+    return {"ok": True, "msg": msg, **status}
 
 
 def logout() -> None:

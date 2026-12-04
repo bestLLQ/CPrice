@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import logging
 import re
 import threading
 import time
@@ -20,6 +21,8 @@ from pydantic import BaseModel
 
 from . import db, dewu_bridge, selfdestruct, sourcing
 from .paths import frontend_dist_dir, image_cache_dir
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="CPrice", version="1.0.0")
 app.add_middleware(
@@ -133,8 +136,14 @@ def api_logout():
 def api_device_reset():
     """Rotate the local device identity and mint a brand-new SK (logs out)."""
     try:
-        return JSONResponse(dewu_bridge.reset_device(), status_code=200)
+        result = dewu_bridge.reset_device()
+        logger.warning(
+            "device identity rotated (sk_source=%s)",
+            result.get("device_sk_source") or "unknown",
+        )
+        return JSONResponse(result, status_code=200)
     except Exception as exc:
+        logger.exception("device identity reset failed")
         return JSONResponse({"ok": False, "msg": str(exc)}, status_code=500)
 
 

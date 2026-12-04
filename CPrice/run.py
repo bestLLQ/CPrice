@@ -69,8 +69,24 @@ def _pick_port(preferred: int = 8788) -> int:
     return preferred
 
 
+def _mint_sk_child(args: list[str]) -> int:
+    """Internal CLI used by identity.py to isolate native SK minting.
+
+    Windowed PyInstaller builds have no console, so the result is exchanged
+    through a temporary JSON file rather than stdout.
+    """
+    if len(args) != 1:
+        return 2
+    from backend.identity import write_mint_result
+
+    return 0 if write_mint_result(args[0]) else 1
+
+
 def main() -> int:
     _ensure_stdio()
+
+    if len(sys.argv) >= 2 and sys.argv[1] == "--mint-sk-json":
+        return _mint_sk_child(sys.argv[2:])
 
     import logging
 

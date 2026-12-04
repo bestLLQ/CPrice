@@ -14,14 +14,23 @@ from __future__ import annotations
 
 import importlib
 import json
+import logging
 import os
 import secrets
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
-from .paths import app_root, data_dir, profile_file
+from .paths import app_root, data_dir, is_frozen, profile_file
+
+logger = logging.getLogger(__name__)
+
+SK_MIN_LENGTH = 40
+SK_MINT_FLAG = "--mint-sk-json"
+SK_MINT_TIMEOUT = 60.0
 
 # Curated, internally consistent device specs (screen / battery / SoC / RAM must
 # agree with the model, otherwise risk control sees an impossible device).
@@ -224,8 +233,13 @@ def _load_mint_module():
     return importlib.import_module("mint")
 
 
-def mint_sk() -> str:
-    """Mint a fresh SK via one empty-records /call request. Returns '' on failure."""
+def _valid_sk(value: Any) -> str:
+    sk = str(value or "").strip()
+    return sk if len(sk) > SK_MIN_LENGTH and not any(ch.isspace() for ch in sk) else ""
+
+
+def mint_sk_inprocess() -> str:
+    """Mint an SK in this process. Native simulator crashes cannot be caught."""
     try:
         mint = _load_mint_module()
         if mint is None:
@@ -233,16 +247,94 @@ def mint_sk() -> str:
         lfgen = importlib.import_module("lfgen")
         raw, _arg = lfgen.gen(b"")
         res = mint.call_call(raw)
-        sk = str(res.get("sk") or "")
-        if res.get("http") == 200 and not res.get("sm") and len(sk) > 40:
+        sk = _valid_sk(res.get("sk"))
+        if res.get("http") == 200 and not res.get("sm") and sk:
             return sk
-    except Exception:
+    except Exception:  # noqa: BLE001 - mint failures must fall back to template SK
+        logger.exception("in-process SK mint failed")
         return ""
     return ""
 
 
+def _mint_sk_subprocess() -> str:
+    """Run the native Unicorn minter in a disposable child process.
+
+    On some Windows PyInstaller builds the bundled Unicorn/DLL layer raises an
+    access violation that terminates the process immediately.  Python cannot
+    catch that, so frozen builds isolate minting here; a crashed child only
+    makes this function return an empty SK while the desktop app stays alive.
+    """
+    try:
+        timeout = float(os.environ.get("CPRICE_SK_MINT_TIMEOUT") or SK_MINT_TIMEOUT)
+    except (TypeError, ValueError):
+        timeout = SK_MINT_TIMEOUT
+    timeout = max(5.0, min(timeout, 180.0))
+
+    with tempfile.TemporaryDirectory(prefix="cprice-sk-mint-") as tmp:
+        result_file = Path(tmp) / "result.json"
+        env = os.environ.copy()
+        env["CPRICE_SK_MINT_INPROCESS"] = "1"
+        kwargs: dict[str, Any] = {
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "timeout": timeout,
+            "check": False,
+        }
+        if sys.platform.startswith("win"):
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.run(
+                [sys.executable, SK_MINT_FLAG, str(result_file)],
+                **kwargs,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning("SK mint child timed out after %.1fs", timeout)
+            return ""
+        except Exception:  # noqa: BLE001 - launch failures also fall back
+            logger.exception("could not launch SK mint child")
+            return ""
+
+        if proc.returncode != 0:
+            logger.warning("SK mint child exited with code %s", proc.returncode)
+            return ""
+        try:
+            payload = json.loads(result_file.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - missing/corrupt child output
+            logger.warning("SK mint child produced no valid result file")
+            return ""
+        sk = _valid_sk(payload.get("sk") if isinstance(payload, dict) else "")
+        if not sk:
+            logger.warning("SK mint child returned an empty SK")
+        return sk
+
+
+def write_mint_result(output: Path | str) -> bool:
+    """Internal child-process entry point used by :mod:`run`."""
+    out = Path(output)
+    sk = mint_sk_inprocess()
+    payload = {"ok": bool(sk), "sk": sk}
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        temp = out.with_suffix(out.suffix + ".tmp")
+        temp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(temp, out)
+    except Exception:  # noqa: BLE001 - parent treats a missing file as failure
+        logger.exception("could not write SK mint result")
+        return False
+    return bool(sk)
+
+
+def mint_sk() -> str:
+    """Mint a fresh SK, isolating native simulation in frozen builds."""
+    if is_frozen() and os.environ.get("CPRICE_SK_MINT_INPROCESS") != "1":
+        return _mint_sk_subprocess()
+    return mint_sk_inprocess()
+
+
 def _fresh_sk(prof: dict[str, Any]) -> str:
-    sk = mint_sk()
+    sk = _valid_sk(mint_sk())
     if sk:
         prof["sk_source"] = "mint"
         return sk
@@ -308,5 +400,6 @@ def profile_info() -> dict[str, str]:
 
 __all__ = [
     "DEVICE_SPECS", "new_uuid", "new_oaid", "new_fingerprint", "new_profile",
-    "mint_sk", "template_sk", "ensure_profile", "profile_info",
+    "mint_sk", "mint_sk_inprocess", "write_mint_result", "template_sk",
+    "ensure_profile", "profile_info",
 ]
