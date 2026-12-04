@@ -7,6 +7,8 @@ from PyInstaller.utils.hooks import collect_all, collect_submodules
 _root = os.path.abspath(".")
 _code572 = os.path.abspath("../code")
 _skmint = os.path.abspath(os.path.join(_root, "backend", "sk_mint"))
+_icon_ico = os.path.join(_root, "assets", "CPrice.ico")
+_icon_icns = os.path.join(_root, "assets", "CPrice.icns")
 
 datas = [
     (os.path.join(_root, "frontend", "dist"), "frontend/dist"),
@@ -59,9 +61,12 @@ a = Analysis(
 pyz = PYZ(a.pure)
 
 if sys.platform.startswith("win"):
-    exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name="CPrice", upx=False, console=False)
+    exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name="CPrice", upx=False, console=False,
+              icon=_icon_ico if os.path.exists(_icon_ico) else None)
 else:
-    exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="CPrice", console=False)
+    exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="CPrice", console=False,
+              icon=_icon_icns if os.path.exists(_icon_icns) else None)
     coll = COLLECT(exe, a.binaries, a.datas, name="CPrice")
     if sys.platform == "darwin":
-        app = BUNDLE(coll, name="CPrice.app", bundle_identifier="com.local.cprice")
+        app = BUNDLE(coll, name="CPrice.app", bundle_identifier="com.local.cprice",
+                     icon=_icon_icns if os.path.exists(_icon_icns) else None)

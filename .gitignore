@@ -35,3 +35,6 @@ reports/
 CPrice/backend/data/
 *.db
 *.sqlite3
+
+# 图标生成中间产物（make_icon.py 可重建）
+CPrice/assets/CPrice.iconset/

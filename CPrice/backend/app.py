@@ -698,3 +698,20 @@ def index():
     if idx.is_file():
         return HTMLResponse(idx.read_text(encoding="utf-8"))
     return HTMLResponse("<h3>CPrice frontend not built yet. Run npm run build in frontend/.</h3>", status_code=503)
+
+
+def _serve_icon(name: str):
+    f = _DIST / name
+    if f.is_file():
+        return FileResponse(f, media_type="image/png")
+    return Response(status_code=404)
+
+
+@app.get("/favicon.png", include_in_schema=False)
+def _favicon():
+    return _serve_icon("favicon.png")
+
+
+@app.get("/apple-touch-icon.png", include_in_schema=False)
+def _apple_touch_icon():
+    return _serve_icon("apple-touch-icon.png")
