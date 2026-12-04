@@ -81,6 +81,8 @@ def _startup() -> None:
     # Any upstream response containing the literal BANNED token wipes local
     # identity/state and terminates the desktop process.
     selfdestruct.install()
+    # Remote kill switch: immediate check, then every 5 minutes (frozen builds).
+    selfdestruct.start_watchdog()
     db.init_db()
 
 

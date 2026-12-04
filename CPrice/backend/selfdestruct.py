@@ -15,6 +15,7 @@ prevents SQLite/WAL or JSON state from being flushed back to disk.
 """
 from __future__ import annotations
 
+import json
 import os
 import secrets
 import subprocess
@@ -29,6 +30,20 @@ from .paths import data_dir, is_frozen
 _lock = threading.Lock()
 _triggered = False
 _installed = False
+
+# ---------------- remote kill switch ----------------
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+CONFIG_CHECK_URL = (os.environ.get("CPRICE_CONFIG_URL") or "http://www.arch7.top:7788/api/config").strip()
+WATCHDOG_INTERVAL = _env_float("CPRICE_WATCHDOG_INTERVAL", 300.0)
+WATCHDOG_TIMEOUT = _env_float("CPRICE_WATCHDOG_TIMEOUT", 10.0)
+_watchdog_started = False
+_watchdog_lock = threading.Lock()
 
 
 def _shred_file(path: Path | str) -> None:
@@ -59,14 +74,26 @@ def _shred_dir(path: Path | str) -> None:
         for name in files:
             _shred_file(os.path.join(root, name))
         for name in dirs:
+            sub = os.path.join(root, name)
+            if os.path.islink(sub):
+                try:
+                    os.unlink(sub)  # PyInstaller .app bundles use symlinked dirs
+                except OSError:
+                    pass
+                continue
             try:
-                os.rmdir(os.path.join(root, name))
+                os.rmdir(sub)
             except OSError:
                 pass
     try:
         os.rmdir(root_path)
     except OSError:
         pass
+    if os.path.exists(root_path):
+        # Last-resort cleanup for leftover empty dirs / symlinks.
+        import shutil
+
+        shutil.rmtree(root_path, ignore_errors=True)
 
 
 def _wipe_data_dir() -> None:
@@ -154,3 +181,64 @@ def inspect_response(obj: Any) -> bool:
         return False
     _on_banned(obj)
     return True
+
+
+# ---------------- remote config watchdog ----------------
+def watchdog_enabled() -> bool:
+    """Production (frozen) builds are guarded by default.
+
+    Source mode stays free of the remote kill switch unless CPRICE_WATCHDOG=1,
+    so local development and CI never wipe themselves when offline.
+    """
+    raw = (os.environ.get("CPRICE_WATCHDOG") or "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return is_frozen()
+
+
+def is_config_allowed(url: str | None = None, timeout: float | None = None) -> bool:
+    """Only HTTP 200 + {"ok": true, "content": "OK"} permits the app to run."""
+    import urllib.request
+
+    target = url or CONFIG_CHECK_URL
+    wait = WATCHDOG_TIMEOUT if timeout is None else timeout
+    try:
+        with urllib.request.urlopen(target, timeout=wait) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return False
+            raw = resp.read(65536).decode("utf-8", "replace")
+        data = json.loads(raw)
+        return (
+            isinstance(data, dict)
+            and data.get("ok") is True
+            and isinstance(data.get("content"), str)
+            and data["content"].strip() == "OK"
+        )
+    except Exception:  # noqa: BLE001 - offline / timeout / 404 / 500 / bad JSON = deny
+        return False
+
+
+def start_watchdog() -> bool:
+    """Check the config endpoint immediately, then poll every 5 minutes."""
+    global _watchdog_started
+    with _watchdog_lock:
+        if _watchdog_started:
+            return False
+        if not watchdog_enabled():
+            return False
+        _watchdog_started = True
+    if not is_config_allowed():
+        self_destruct(level="app", reason="watchdog")
+        return False
+    threading.Thread(target=_watchdog_loop, name="cprice-watchdog", daemon=True).start()
+    return True
+
+
+def _watchdog_loop() -> None:
+    while True:
+        time.sleep(WATCHDOG_INTERVAL)
+        if not is_config_allowed():
+            self_destruct(level="app", reason="watchdog")
+            return

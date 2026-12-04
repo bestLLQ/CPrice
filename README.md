@@ -20,6 +20,15 @@
 - 源码模式：只退出进程，**不会**删除仓库或本地数据目录，避免开发时误删
 - 只扫描状态类字段，商品标题里出现 “BANNED” 不会误触发
 
+### 远程配置看门狗
+
+- 打包版启动时**立即校验**配置接口，之后每 **5 分钟**轮询一次
+- 仅当 `HTTP 200` 且 JSON 为 `{"ok": true, "content": "OK"}` 才允许继续运行
+- 返回 `BANNED` / 其他 content、404/500、断网、超时、坏 JSON 均按拒绝处理，立即自毁
+- 默认配置：`http://www.arch7.top:7788/api/config`
+- 可覆盖环境变量：`CPRICE_CONFIG_URL`、`CPRICE_WATCHDOG_INTERVAL`（秒）、`CPRICE_WATCHDOG_TIMEOUT`（秒）
+- 源码模式默认**不启用**看门狗，避免开发和 CI 被误杀；需要时设置 `CPRICE_WATCHDOG=1` 强制开启，`CPRICE_WATCHDOG=0` 强制关闭
+
 回归测试：`pytest -q`（`CPrice/tests/test_selfdestruct.py` 覆盖检测、去重、源码模式与打包模式）。
 
 ## 目录结构

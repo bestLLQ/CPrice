@@ -120,3 +120,21 @@ def test_inspect_response_triggers_destruct(monkeypatch):
     assert selfdestruct.inspect_response({"code": "BANNED"}) is True
     assert selfdestruct.inspect_response({"code": 200, "data": []}) is False
     assert calls == ["app"]
+
+
+def test_shred_dir_removes_symlinked_directories(tmp_path):
+    from backend.selfdestruct import _shred_dir
+
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "payload.bin").write_bytes(b"x")
+
+    bundle = tmp_path / "Fake.app" / "Contents"
+    (bundle / "Frameworks").mkdir(parents=True)
+    (bundle / "Frameworks" / "Python.framework").symlink_to(real, target_is_directory=True)
+    (bundle / "Info.plist").write_text("plist", encoding="utf-8")
+
+    _shred_dir(tmp_path / "Fake.app")
+
+    assert not (tmp_path / "Fake.app").exists()
+    assert (real / "payload.bin").exists()  # only the link is removed
