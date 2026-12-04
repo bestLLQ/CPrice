@@ -1,10 +1,12 @@
 """Bridge between CPrice FastAPI backend and 5.72.0/code (login572 + dewu572)."""
 from __future__ import annotations
 
+import base64
 import json
 import re
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +48,8 @@ def _load_or_init_identity() -> tuple[dict[str, Any], dict[str, Any]]:
     prof = _ensure_profile()
     sf = session_file()
     state = login572.load_state(str(sf))
+    if not isinstance(state, dict):
+        state = {}
     # No identity yet, or the device was regenerated -> fresh session identity.
     if not state.get("uuid") or state.get("uuid") != prof["uuid"]:
         phone = str(state.get("phone") or "")
@@ -59,25 +63,185 @@ def _load_or_init_identity() -> tuple[dict[str, Any], dict[str, Any]]:
     return state, prof
 
 
+class _HTTPResponse(dict):
+    """Decoded response body plus HTTP metadata used by the auth flow."""
+
+    def __init__(self, body: dict[str, Any], status: int | None = None,
+                 headers: dict[str, Any] | None = None):
+        super().__init__(body)
+        self.http_status = status
+        self.headers = headers or {}
+
+
+def _header_value(headers: dict[str, Any], *names: str) -> str:
+    """Read an HTTP header case-insensitively, including repeated values."""
+    wanted = {name.lower() for name in names}
+    for key, value in (headers or {}).items():
+        if str(key).lower() not in wanted:
+            continue
+        if isinstance(value, (list, tuple)):
+            return ", ".join(str(item) for item in value)
+        return str(value or "")
+    return ""
+
+
+def _response_body(result: Any) -> _HTTPResponse:
+    """Normalize ``login572.http_post`` output while preserving response headers.
+
+    ``login572`` returns ``(http_status, body, headers)`` while older bridge
+    call sites assumed a plain dictionary.  The returned dict remains backward
+    compatible, with HTTP metadata available as ``http_status`` and ``headers``
+    attributes (never serialized to the frontend).
+    """
+    if isinstance(result, _HTTPResponse):
+        return result
+    if isinstance(result, dict):
+        return _HTTPResponse(dict(result))
+    if isinstance(result, tuple):
+        status = result[0] if len(result) >= 1 else None
+        body = result[1] if len(result) >= 2 else {}
+        headers = result[2] if len(result) >= 3 and isinstance(result[2], dict) else {}
+        try:
+            status_int = int(status) if status is not None else None
+        except (TypeError, ValueError):
+            status_int = None
+        if isinstance(body, dict):
+            decoded = dict(body)
+            if status_int not in (None, 200):
+                decoded["_http_status"] = status_int
+            return _HTTPResponse(decoded, status_int, dict(headers))
+        return _HTTPResponse({
+            "_http_status": status_int,
+            "raw": body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else repr(body),
+        }, status_int, dict(headers))
+    return _HTTPResponse({"raw": repr(result)})
+
+
+def _response_status(resp: dict[str, Any]) -> int | None:
+    status = getattr(resp, "http_status", None)
+    if status is not None:
+        return status
+    raw = resp.get("_http_status")
+    try:
+        return int(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_login_credentials(resp: dict[str, Any]) -> tuple[str, str, dict[str, Any]]:
+    """Extract ``X-Auth-Token`` and ``duToken`` from body and response headers.
+
+    Real unionLogin responses commonly expose the JWT in ``X-Auth-Token`` and
+    the login token through ``Set-Cookie: duToken=...``.  The CLI login path
+    already supports both; the bridge must preserve the same behavior.
+    """
+    data = resp.get("data") or {}
+    if not isinstance(data, dict):
+        data = {}
+    login_info = data.get("loginInfo") or {}
+    if not isinstance(login_info, dict):
+        login_info = {}
+
+    headers = getattr(resp, "headers", {}) or {}
+    x_tok = _header_value(headers, "X-Auth-Token", "x-auth-token")
+    if not x_tok:
+        x_tok = str(
+            login_info.get("token")
+            or login_info.get("xAuthToken")
+            or data.get("token")
+            or data.get("xAuthToken")
+            or data.get("authToken")
+            or resp.get("token")
+            or ""
+        )
+
+    login_tok = str(
+        login_info.get("loginToken")
+        or login_info.get("duToken")
+        or data.get("loginToken")
+        or data.get("duToken")
+        or data.get("duloginToken")
+        or resp.get("loginToken")
+        or ""
+    )
+    if not login_tok:
+        cookie = _header_value(headers, "Set-Cookie", "set-cookie")
+        match = re.search(r"(?:^|[;,]\s*)duToken=([^;,\s]+)", cookie, re.IGNORECASE)
+        if match:
+            login_tok = urllib.parse.unquote(match.group(1).strip('"\''))
+
+    return x_tok.strip(), login_tok.strip(), data
+
+
+def _login_ok(resp: dict[str, Any]) -> bool:
+    status = _response_status(resp)
+    if status not in (None, 200):
+        return False
+    code = resp.get("code")
+    if code not in (None, "") and str(code) != "200":
+        return False
+    x_tok, login_tok, _data = _extract_login_credentials(resp)
+    return bool(x_tok and login_tok)
+
+
+def _b64url_prefix(adi: str) -> str:
+    try:
+        raw = base64.urlsafe_b64decode(adi + "=" * (-len(adi) % 4))
+        return base64.urlsafe_b64encode(raw[:16]).decode().rstrip("=")
+    except Exception:
+        return ""
+
+
 def _save_login_result(state: dict[str, Any], resp: dict[str, Any], phone: str) -> dict[str, Any]:
     import login572
 
-    data = resp.get("data") or {}
-    if isinstance(data, dict):
-        login_tok = data.get("loginToken") or ""
-        x_tok = data.get("token") or data.get("xAuthToken") or ""
-        if x_tok and not x_tok.lower().startswith("bearer "):
-            x_tok = "Bearer " + x_tok
-        jwt_info = login572.jwt_payload(x_tok) if x_tok else {}
-        state.update({
-            "phone": phone,
-            "user_id": data.get("userId") or jwt_info.get("userId") or state.get("user_id", ""),
-            "user_name": data.get("userName") or state.get("user_name", ""),
-            "login_token": login_tok,
-            "x_auth_token": x_tok,
-            "logged_in_at": int(time.time()),
-        })
-        login572.save_state(str(session_file()), state)
+    x_tok, login_tok, data = _extract_login_credentials(resp)
+    if not x_tok or not login_tok:
+        return state
+    if not x_tok.lower().startswith("bearer "):
+        x_tok = "Bearer " + x_tok
+
+    login_info = data.get("loginInfo") or {}
+    if not isinstance(login_info, dict):
+        login_info = {}
+    try:
+        jwt_info = login572.jwt_payload(x_tok) or {}
+    except Exception:
+        jwt_info = {}
+
+    identity = state.get("identity") if isinstance(state.get("identity"), dict) else state
+    adi = str(identity.get("adi") or state.get("adi") or "")
+    adi_pool = state.get("adi_pool")
+    if not isinstance(adi_pool, list) or not adi_pool:
+        adi_pool = [adi] if adi else []
+    now = int(time.time())
+    state.update({
+        "phone": phone,
+        "user_id": (
+            login_info.get("userId") or data.get("userId")
+            or jwt_info.get("userId") or state.get("user_id", "")
+        ),
+        "user_name": (
+            login_info.get("userName") or data.get("userName")
+            or jwt_info.get("userName") or state.get("user_name", "")
+        ),
+        "login_token": login_tok,
+        "x_auth_token": x_tok,
+        "uuid": identity.get("uuid") or state.get("uuid", ""),
+        "oaid": identity.get("oaid") or state.get("oaid", ""),
+        "sk": identity.get("sk") or state.get("sk", ""),
+        "skc": identity.get("skc") or state.get("skc", ""),
+        "adi": adi,
+        "adi_pool": adi_pool,
+        "adi_prefix_b64": _b64url_prefix(adi) or state.get("adi_prefix_b64", ""),
+        "ltk_suffix": identity.get("ltk_suffix") or state.get("ltk_suffix", ""),
+        "shumeiid": identity.get("shumeiid") or state.get("shumeiid", ""),
+        "jwt_exp": jwt_info.get("exp", 0),
+        "saved_at": now,
+        "logged_in_at": now,
+        "login_version": getattr(login572, "VERSION", "5.72.0"),
+    })
+    login572.save_state(str(session_file()), state)
     return state
 
 
@@ -104,7 +268,8 @@ def _device_fields() -> dict[str, Any]:
 
 def _anonymous_status() -> dict[str, Any]:
     return {
-        "logged_in": False, "phone": "", "user_id": "", "user_name": "",
+        "logged_in": False, "session_expired": False,
+        "phone": "", "user_id": "", "user_name": "",
         "uuid": "", **_device_fields(),
     }
 
@@ -117,16 +282,32 @@ def auth_status() -> dict[str, Any]:
         st = json.loads(sf.read_text(encoding="utf-8"))
     except Exception:
         return _anonymous_status()
+    if not isinstance(st, dict):
+        return _anonymous_status()
     tok = str(st.get("login_token") or "").strip()
     x_tok = str(st.get("x_auth_token") or "").strip()
+    try:
+        jwt_exp = int(st.get("jwt_exp") or 0)
+    except (TypeError, ValueError):
+        jwt_exp = 0
+    if not jwt_exp and x_tok:
+        try:
+            import login572
+
+            jwt_exp = int((login572.jwt_payload(x_tok) or {}).get("exp") or 0)
+        except Exception:
+            jwt_exp = 0
+    expired = bool(jwt_exp and jwt_exp <= int(time.time()))
     phone = str(st.get("phone") or "")
     masked = (phone[:3] + "****" + phone[-4:]) if len(phone) >= 7 else phone
+    uuid = str(st.get("uuid") or "").strip()
     info: dict[str, Any] = {
-        "logged_in": bool(tok and x_tok),
+        "logged_in": bool(tok and x_tok and uuid) and not expired,
+        "session_expired": expired,
         "phone": masked,
         "user_id": str(st.get("user_id") or ""),
         "user_name": str(st.get("user_name") or ""),
-        "uuid": str(st.get("uuid") or ""),
+        "uuid": uuid,
         "logged_in_at": st.get("logged_in_at"),
     }
     info.update(_device_fields())
@@ -145,6 +326,8 @@ def reset_device() -> dict[str, Any]:
 
     sf = session_file()
     old = login572.load_state(str(sf)) if sf.is_file() else {}
+    if not isinstance(old, dict):
+        old = {}
     phone = str(old.get("phone") or "")
     prof = _ensure_profile(force=True)
     state = login572.new_identity(prof)
@@ -167,32 +350,14 @@ def logout() -> None:
         st = json.loads(sf.read_text(encoding="utf-8"))
     except Exception:
         st = {}
-    for k in ("login_token", "x_auth_token", "user_id", "user_name"):
+    if not isinstance(st, dict):
+        st = {}
+    for k in ("login_token", "x_auth_token", "user_id", "user_name",
+              "jwt_exp", "logged_in_at", "login_version"):
         st.pop(k, None)
-    sf.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+    import login572
 
-
-def _response_body(result: Any) -> dict[str, Any]:
-    """Normalize ``login572.http_post`` output to its response dictionary.
-
-    ``login572`` returns ``(http_status, body, headers)`` while older bridge
-    call sites assumed a plain dictionary. Keeping the conversion at this
-    boundary makes all auth paths tolerant of both forms.
-    """
-    if isinstance(result, dict):
-        return result
-    if isinstance(result, tuple):
-        status = result[0] if len(result) >= 1 else None
-        body = result[1] if len(result) >= 2 else {}
-        if isinstance(body, dict):
-            if status not in (None, 200):
-                body = {**body, "_http_status": status}
-            return body
-        return {
-            "_http_status": status,
-            "raw": body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else repr(body),
-        }
-    return {"raw": repr(result)}
+    login572.save_state(str(sf), st)
 
 
 def _handle_485_and_retry(result: Any, state: dict[str, Any], prof: dict[str, Any], retry_fn):
@@ -200,7 +365,7 @@ def _handle_485_and_retry(result: Any, state: dict[str, Any], prof: dict[str, An
 
     resp = _response_body(result)
     code = resp.get("code")
-    if str(code) != "485":
+    if str(code) != "485" and _response_status(resp) != 485:
         return resp
     sid = login572.extract_sid(resp)
     if not sid:
@@ -225,7 +390,7 @@ def send_sms_code(phone: str) -> dict[str, Any]:
     state, prof = _load_or_init_identity()
     resp = login572.send_captcha(state, phone)
     resp = _handle_485_and_retry(resp, state, prof, lambda: login572.send_captcha(state, phone))
-    ok = str(resp.get("code")) == "200"
+    ok = _response_status(resp) in (None, 200) and str(resp.get("code")) == "200"
     return {"ok": ok, "code": resp.get("code"), "msg": resp.get("msg") or ("发送成功" if ok else "发送失败"), "raw": resp}
 
 
@@ -235,7 +400,7 @@ def login_sms(phone: str, code: str) -> dict[str, Any]:
     state, prof = _load_or_init_identity()
     resp = login572.union_login(state, phone, code)
     resp = _handle_485_and_retry(resp, state, prof, lambda: login572.union_login(state, phone, code))
-    ok = str(resp.get("code")) == "200" and bool((resp.get("data") or {}).get("loginToken"))
+    ok = _login_ok(resp)
     if ok:
         _save_login_result(state, resp, phone)
     return {
@@ -252,7 +417,7 @@ def login_password(phone: str, password: str) -> dict[str, Any]:
     state, prof = _load_or_init_identity()
     resp = login572.union_login_pwd(state, phone, password)
     resp = _handle_485_and_retry(resp, state, prof, lambda: login572.union_login_pwd(state, phone, password))
-    ok = str(resp.get("code")) == "200" and bool((resp.get("data") or {}).get("loginToken"))
+    ok = _login_ok(resp)
     if ok:
         _save_login_result(state, resp, phone)
     return {

@@ -134,6 +134,392 @@ def test_auth_bridge_accepts_login572_http_tuple(monkeypatch, tmp_path):
     assert pwd["status"]["logged_in"] is True
 
 
+def _fake_login_module(monkeypatch, *, sms_result, pwd_result=None):
+    import json
+
+    class FakeLogin:
+        VERSION = "5.72.0"
+
+        @staticmethod
+        def save_state(path, state):
+            Path(path).write_text(json.dumps(state), encoding="utf-8")
+
+        @staticmethod
+        def jwt_payload(_token):
+            return {"userId": 9001, "userName": "tester", "exp": 1999999999}
+
+        @staticmethod
+        def union_login(_state, _phone, _code):
+            return sms_result
+
+        @staticmethod
+        def union_login_pwd(_state, _phone, _password):
+            return pwd_result if pwd_result is not None else sms_result
+
+        @staticmethod
+        def extract_sid(_obj):
+            return ""
+
+    monkeypatch.setitem(sys.modules, "login572", FakeLogin)
+    return FakeLogin
+
+
+def _jwt_token(payload):
+    import base64
+    import json
+
+    def enc(value):
+        raw = json.dumps(value, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+    return enc({"alg": "none", "typ": "JWT"}) + "." + enc(payload) + "."
+
+
+def _base_auth_state():
+    return {
+        "uuid": "a" * 32,
+        "oaid": "b" * 16,
+        "sk": "s" * 92,
+        "skc": "c" * 42,
+        "adi": "Z" * 43 + "=",
+        "ltk_suffix": "abc123",
+        "shumeiid": "20260101000000" + "d" * 48,
+    }
+
+
+def test_sms_login_uses_header_jwt_and_cookie_login_token(monkeypatch, tmp_path):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import dewu_bridge
+
+    body = {
+        "code": 200,
+        "msg": "登录成功",
+        "data": {"userId": 123, "userName": "alice"},
+    }
+    headers = {
+        "X-Auth-Token": "eyJhbGciOiJub25lIn0.eyJ1c2VySWQiOjEyMywidXNlck5hbWUiOiJhbGljZSIsImV4cCI6MTk5OTk5OTk5OX0.",
+        "Set-Cookie": "duToken=header-login-token; Path=/; HttpOnly",
+    }
+    _fake_login_module(monkeypatch, sms_result=(200, body, headers))
+    monkeypatch.setattr(dewu_bridge, "_load_or_init_identity", lambda: (_base_auth_state(), {}))
+
+    result = dewu_bridge.login_sms("13800138000", "1234")
+
+    assert result["ok"] is True
+    assert result["status"]["logged_in"] is True
+    saved = __import__("json").loads((tmp_path / "session.json").read_text(encoding="utf-8"))
+    assert saved["login_token"] == "header-login-token"
+    assert saved["x_auth_token"].startswith("Bearer ")
+    assert saved["uuid"] == "a" * 32
+    assert saved["oaid"] == "b" * 16
+    assert saved["sk"] == "s" * 92
+    assert saved["skc"] == "c" * 42
+    assert saved["adi_pool"] == ["Z" * 43 + "="]
+    assert saved["ltk_suffix"] == "abc123"
+    assert saved["shumeiid"].startswith("20260101000000")
+    assert saved["user_id"] == 123
+    assert saved["user_name"] == "alice"
+    assert saved["jwt_exp"] == 1999999999
+    assert saved["saved_at"] > 0
+    assert saved["login_version"] == "5.72.0"
+
+
+def test_password_login_accepts_nested_login_info(monkeypatch, tmp_path):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import dewu_bridge
+
+    result_tuple = (
+        200,
+        {
+            "code": "200",
+            "data": {
+                "loginInfo": {
+                    "loginToken": "nested-login-token",
+                    "token": _jwt_token({
+                        "uuid": "a" * 32,
+                        "userId": 456,
+                        "userName": "bob",
+                        "exp": 1999999999,
+                    }),
+                    "userId": 456,
+                    "userName": "bob",
+                }
+            },
+        },
+        {},
+    )
+    _fake_login_module(monkeypatch, sms_result=result_tuple)
+    monkeypatch.setattr(dewu_bridge, "_load_or_init_identity", lambda: (_base_auth_state(), {}))
+
+    result = dewu_bridge.login_password("13800138000", "secret")
+
+    assert result["ok"] is True
+    assert result["status"]["logged_in"] is True
+    saved = __import__("json").loads((tmp_path / "session.json").read_text(encoding="utf-8"))
+    assert saved["login_token"] == "nested-login-token"
+    assert saved["x_auth_token"].startswith("Bearer eyJ")
+    assert saved["user_id"] == 456
+    assert saved["user_name"] == "bob"
+
+
+def test_login_accepts_response_without_business_code_when_tokens_exist(monkeypatch, tmp_path):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import dewu_bridge
+
+    token = _jwt_token({"uuid": "a" * 32, "exp": 1999999999})
+    result_tuple = (200, {"data": {"loginToken": "lt"}}, {"X-Auth-Token": token})
+    _fake_login_module(monkeypatch, sms_result=result_tuple)
+    monkeypatch.setattr(dewu_bridge, "_load_or_init_identity", lambda: (_base_auth_state(), {}))
+
+    result = dewu_bridge.login_sms("13800138000", "1234")
+
+    assert result["ok"] is True
+    assert result["status"]["logged_in"] is True
+
+
+def test_saved_session_is_readable_by_dewu_session(monkeypatch, tmp_path):
+    import json
+
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import dewu_bridge
+
+    token = _jwt_token({"uuid": "a" * 32, "userId": 789, "exp": 1999999999})
+    _fake_login_module(
+        monkeypatch,
+        sms_result=(200, {"code": 200, "data": {}}, {"X-Auth-Token": token, "Set-Cookie": "duToken=lt; Path=/"}),
+    )
+    monkeypatch.setattr(dewu_bridge, "_load_or_init_identity", lambda: (_base_auth_state(), {}))
+    assert dewu_bridge.login_sms("13800138000", "1234")["ok"] is True
+
+    profile = {
+        "device_trait": "KB2000",
+        "device_brand": "OnePlus",
+        "android_version": "14",
+        "build_id": "UKQ1.230924.001",
+    }
+    profile_path = tmp_path / "device_profile.json"
+    profile_path.write_text(json.dumps(profile), encoding="utf-8")
+
+    code_dir = Path(__file__).resolve().parent.parent.parent / "code"
+    if str(code_dir) not in sys.path:
+        sys.path.insert(0, str(code_dir))
+    from dewu572.client import Session
+
+    session = Session.from_device(str(tmp_path / "session.json"), str(profile_path))
+    assert session.headers["duloginToken"] == "lt"
+    assert session.headers["X-Auth-Token"].startswith("Bearer ")
+    assert session.headers["SK"] == "s" * 92
+    assert session.jwt_uuid == "a" * 32
+
+
+def test_expired_jwt_is_not_reported_as_logged_in(monkeypatch, tmp_path):
+    import json
+
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import dewu_bridge
+
+    state = {
+        **_base_auth_state(),
+        "login_token": "lt",
+        "x_auth_token": "Bearer expired",
+        "jwt_exp": 1,
+    }
+    (tmp_path / "session.json").write_text(json.dumps(state), encoding="utf-8")
+
+    status = dewu_bridge.auth_status()
+    assert status["logged_in"] is False
+    assert status["session_expired"] is True
+
+
+def test_non_200_login_never_persists_credentials(monkeypatch, tmp_path):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import dewu_bridge
+
+    result_tuple = (
+        401,
+        {"code": 200, "data": {"loginToken": "lt", "token": "xt"}},
+        {"X-Auth-Token": "header-jwt"},
+    )
+    _fake_login_module(monkeypatch, sms_result=result_tuple)
+    monkeypatch.setattr(dewu_bridge, "_load_or_init_identity", lambda: (_base_auth_state(), {}))
+
+    result = dewu_bridge.login_sms("13800138000", "1234")
+
+    assert result["ok"] is False
+    assert result["status"]["logged_in"] is False
+    assert not (tmp_path / "session.json").exists()
+
+
+def test_non_200_sms_send_is_not_reported_as_success(monkeypatch, tmp_path):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import dewu_bridge
+
+    class FakeLogin:
+        @staticmethod
+        def send_captcha(_state, _phone):
+            return 429, {"code": 200, "msg": "业务体伪装成功"}, {}
+
+    monkeypatch.setitem(sys.modules, "login572", FakeLogin)
+    monkeypatch.setattr(dewu_bridge, "_load_or_init_identity", lambda: ({}, {}))
+
+    result = dewu_bridge.send_sms_code("13800138000")
+
+    assert result["ok"] is False
+
+
+def test_duplicate_set_cookie_headers_keep_dutoken():
+    code_dir = Path(__file__).resolve().parent.parent.parent / "code"
+    if str(code_dir) not in sys.path:
+        sys.path.insert(0, str(code_dir))
+    from login572 import _response_headers
+
+    headers = _response_headers([
+        ("Set-Cookie", "first=1; Path=/"),
+        ("set-cookie", "duToken=cookie-token; Path=/; HttpOnly"),
+        ("Set-Cookie", "last=3; Path=/"),
+    ])
+
+    assert headers["Set-Cookie"] == [
+        "first=1; Path=/",
+        "duToken=cookie-token; Path=/; HttpOnly",
+        "last=3; Path=/",
+    ]
+
+    from login572 import cookie_value
+
+    assert cookie_value(headers, "duToken") == "cookie-token"
+
+
+def test_login572_load_state_recovers_from_corrupt_json(tmp_path):
+    code_dir = Path(__file__).resolve().parent.parent.parent / "code"
+    if str(code_dir) not in sys.path:
+        sys.path.insert(0, str(code_dir))
+    from login572 import load_state
+
+    path = tmp_path / "session.json"
+    path.write_text("{not-json", encoding="utf-8")
+    assert load_state(str(path)) == {}
+
+    path.write_text("[]", encoding="utf-8")
+    assert load_state(str(path)) == {}
+
+
+def test_auth_status_derives_expiry_when_saved_exp_missing(monkeypatch, tmp_path):
+    import json
+
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import dewu_bridge
+
+    state = {
+        **_base_auth_state(),
+        "login_token": "lt",
+        "x_auth_token": "Bearer " + _jwt_token({"uuid": "a" * 32, "exp": 1}),
+    }
+    (tmp_path / "session.json").write_text(json.dumps(state), encoding="utf-8")
+
+    status = dewu_bridge.auth_status()
+    assert status["logged_in"] is False
+    assert status["session_expired"] is True
+
+
+def test_sms_login_api_accepts_login572_tuple(monkeypatch, tmp_path):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from fastapi.testclient import TestClient
+    from backend import dewu_bridge
+    from backend.app import app
+
+    token = _jwt_token({"uuid": "a" * 32, "userId": 123, "exp": 1999999999})
+    _fake_login_module(
+        monkeypatch,
+        sms_result=(200, {"code": 200, "data": {}}, {
+            "X-Auth-Token": token,
+            "Set-Cookie": "duToken=api-login-token; Path=/",
+        }),
+    )
+    monkeypatch.setattr(dewu_bridge, "_load_or_init_identity", lambda: (_base_auth_state(), {}))
+
+    response = TestClient(app).post(
+        "/api/auth/login/sms",
+        json={"phone": "13800138000", "code": "1234"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert response.json()["status"]["logged_in"] is True
+
+
+def test_http_485_status_retries_and_unwraps_tuple(monkeypatch):
+    from backend import dewu_bridge
+
+    class FakeLogin:
+        @staticmethod
+        def extract_sid(_obj):
+            return "sid-1"
+
+        @staticmethod
+        def solve_485(_sid, _state, _prof):
+            return {"ok": True}
+
+    monkeypatch.setitem(sys.modules, "login572", FakeLogin)
+    result = dewu_bridge._handle_485_and_retry(
+        (485, {"data": {"sessionId": "sid-1"}}, {}),
+        {},
+        {},
+        lambda: (200, {"code": 200}, {"X-Auth-Token": "jwt"}),
+    )
+
+    assert result["code"] == 200
+    assert dewu_bridge._response_status(result) == 200
+    assert dewu_bridge._extract_login_credentials(result)[0] == "jwt"
+
+
+def test_corrupt_session_shapes_do_not_crash_auth_paths(monkeypatch, tmp_path):
+    import json
+
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import dewu_bridge
+
+    session_path = tmp_path / "session.json"
+    session_path.write_text(json.dumps([]), encoding="utf-8")
+    assert dewu_bridge.auth_status()["logged_in"] is False
+
+    dewu_bridge.logout()
+    assert json.loads(session_path.read_text(encoding="utf-8")) == {}
+
+
+def test_485_retry_keeps_response_headers(monkeypatch):
+    from backend import dewu_bridge
+
+    class FakeLogin:
+        @staticmethod
+        def extract_sid(_obj):
+            return "sid-1"
+
+        @staticmethod
+        def solve_485(_sid, _state, _prof):
+            return {"ok": True}
+
+    monkeypatch.setitem(sys.modules, "login572", FakeLogin)
+    result = dewu_bridge._handle_485_and_retry(
+        (200, {"code": "485", "data": {"sessionId": "sid-1"}}, {}),
+        {},
+        {},
+        lambda: (
+            200,
+            {"code": "200", "data": {}},
+            {
+                "X-Auth-Token": "jwt-after-retry",
+                "Set-Cookie": "duToken=login-after-retry; Path=/",
+            },
+        ),
+    )
+    x_tok, login_tok, _data = dewu_bridge._extract_login_credentials(result)
+    assert x_tok == "jwt-after-retry"
+    assert login_tok == "login-after-retry"
+    assert result.http_status == 200
+    assert result.headers["X-Auth-Token"] == "jwt-after-retry"
+
+
 def test_485_retry_unwraps_http_tuple(monkeypatch):
     from backend import dewu_bridge
 
@@ -155,6 +541,7 @@ def test_485_retry_unwraps_http_tuple(monkeypatch):
     )
     assert result["code"] == "200"
     assert result["msg"] == "重发成功"
+    assert result.http_status == 200
 
 
 def test_sourcing_parsers():

@@ -69,13 +69,51 @@ def load_profile(path):
 
 def load_state(path):
     p = Path(path)
-    return json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+    if not p.is_file():
+        return {}
+    try:
+        state = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def header_value(headers, *names):
+    """Return a response header case-insensitively, joining repeats for cookies."""
+    wanted = {str(name).lower() for name in names}
+    items = headers.items() if hasattr(headers, "items") else (headers or [])
+    for key, value in items:
+        if str(key).lower() not in wanted:
+            continue
+        if isinstance(value, (list, tuple)):
+            return ", ".join(str(item) for item in value)
+        return str(value or "")
+    return ""
+
+
+def cookie_value(headers, name):
+    """Extract a cookie value from one or more ``Set-Cookie`` header values."""
+    cookies = header_value(headers, "Set-Cookie", "set-cookie")
+    match = re.search(
+        r"(?:^|[;,])\s*" + re.escape(name) + r"=([^;,\s]+)",
+        cookies,
+        re.IGNORECASE,
+    )
+    if not match:
+        return ""
+    return urllib.parse.unquote(match.group(1).strip("\"'"))
 
 
 def save_state(path, st):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, p)
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
 
 
 def new_identity(profile):
@@ -147,9 +185,9 @@ def http_post(path, headers, body, content_type, timeout=25):
     req = urllib.request.Request(BASE + path, data=data, headers=headers, method="POST")
     try:
         resp = urllib.request.urlopen(req, timeout=timeout)
-        status, raw, rh = resp.status, resp.read(), dict(resp.headers)
+        status, raw, rh = resp.status, resp.read(), _response_headers(resp.headers)
     except urllib.error.HTTPError as exc:
-        status, raw, rh = exc.code, exc.read(), dict(exc.headers or {})
+        status, raw, rh = exc.code, exc.read(), _response_headers(exc.headers)
     if raw[:2] == b"\x1f\x8b":
         try:
             raw = gzip.decompress(raw)
@@ -181,6 +219,35 @@ def http_post(path, headers, body, content_type, timeout=25):
     if os.environ.get("DEWU_LOGIN_DEBUG"):
         Path("/tmp/dewu_login_raw.json").write_bytes(raw)
     return status, obj, rh
+
+
+def _response_headers(headers):
+    """Convert urllib headers to a dict without dropping repeated fields.
+
+    ``dict(HTTPMessage)`` keeps only one ``Set-Cookie`` entry.  Dewu login
+    responds with several cookies on some accounts, and ``duToken`` may not be
+    the first one, so repeated headers are retained as a list instead.
+    """
+    out = {}
+    canonical = {}
+    if headers is None:
+        return out
+    items = headers.items() if hasattr(headers, "items") else headers
+    for key, value in items:
+        name = str(key)
+        lowered = name.lower()
+        actual = canonical.get(lowered)
+        text = str(value)
+        if actual is None:
+            canonical[lowered] = name
+            out[name] = text
+        else:
+            current = out[actual]
+            if isinstance(current, list):
+                current.append(text)
+            else:
+                out[actual] = [current, text]
+    return out
 
 
 def envelope_raw(plaintext):
@@ -419,16 +486,17 @@ def main():
             raise SystemExit("submit 需要 --code")
         status, obj, rh = union_login(ident, a.phone, a.code, a.cc)
     print("[login] http=%s code=%s msg=%s" % (status, obj.get("code"), obj.get("msg")))
-    token = rh.get("X-Auth-Token") or rh.get("x-auth-token") or ""
+    token = header_value(rh, "X-Auth-Token", "x-auth-token")
     data = obj.get("data") or {}
     login_token = ""
     if isinstance(data, dict):
-        login_token = ((data.get("loginInfo") or {}).get("loginToken")
+        login_info = data.get("loginInfo") or {}
+        if not isinstance(login_info, dict):
+            login_info = {}
+        login_token = (login_info.get("loginToken") or login_info.get("duToken")
                        or data.get("loginToken") or data.get("duToken") or "")
     if not login_token:
-        m = re.search(r"duToken=([A-Za-z0-9|._\-]{80,})",
-                      rh.get("Set-Cookie") or rh.get("set-cookie") or "")
-        login_token = m.group(1) if m else ""
+        login_token = cookie_value(rh, "duToken")
     if not token or not login_token:
         print(json.dumps(obj, ensure_ascii=False)[:500])
         return 4
