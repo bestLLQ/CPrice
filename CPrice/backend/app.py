@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, dewu_bridge, sourcing
+from . import db, dewu_bridge, selfdestruct, sourcing
 from .paths import frontend_dist_dir, image_cache_dir
 
 app = FastAPI(title="CPrice", version="1.0.0")
@@ -78,6 +78,9 @@ class SourcingStartReq(BaseModel):
 
 @app.on_event("startup")
 def _startup() -> None:
+    # Any upstream response containing the literal BANNED token wipes local
+    # identity/state and terminates the desktop process.
+    selfdestruct.install()
     db.init_db()
 
 

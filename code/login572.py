@@ -173,6 +173,11 @@ def http_post(path, headers, body, content_type, timeout=25):
             obj = {"raw": raw.decode(errors="replace"), "_decrypt_error": str(exc)}
     if not isinstance(obj, dict):
         obj = {"raw": repr(obj)}
+    try:
+        from dewu572.banned import check_banned
+        check_banned(obj)
+    except ImportError:
+        pass
     if os.environ.get("DEWU_LOGIN_DEBUG"):
         Path("/tmp/dewu_login_raw.json").write_bytes(raw)
     return status, obj, rh

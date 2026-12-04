@@ -134,4 +134,6 @@ class Session:
     def call(self, path: str, body: dict, encrypt: bool = True):
         status, raw = self.post(path, body, encrypt=encrypt)
         obj, kind = decrypt_response(raw)
+        from .banned import check_banned
+        check_banned(obj)
         return {"http": status, "kind": kind, "body": obj}

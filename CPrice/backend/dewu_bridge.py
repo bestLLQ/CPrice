@@ -322,6 +322,11 @@ def extract_categories(search_resp: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _unwrap(resp: Any) -> dict[str, Any]:
     """Unwrap dewu572 Session.call() envelope {'status'/'headers'/'body': ...}."""
+    from . import selfdestruct
+
+    # Protocol-layer hook normally catches this first; keep a second line of
+    # defence so every backend code path is covered.
+    selfdestruct.inspect_response(resp)
     if not isinstance(resp, dict):
         return {}
     if isinstance(resp.get("body"), dict):

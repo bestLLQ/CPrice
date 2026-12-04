@@ -38,6 +38,7 @@ hidden += [
     "uvicorn.lifespan.on", "platformdirs", "sqlite3", "multipart",
     # top-level modules inside backend/sk_mint (added to sys.path at runtime)
     "mint", "lfgen", "harness", "libargs",
+    "dewu572.banned",
 ]
 
 # pywebview only needs Cocoa (macOS) / EdgeChromium (Windows).  Silencing
