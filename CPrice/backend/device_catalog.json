@@ -1,0 +1,573 @@
+{
+  "schema_version": 1,
+  "catalog_version": "2026.12.05",
+  "retrieved_at": "2026-12-05",
+  "selection": "weighted random by Chinese installed-base share; one complete record is copied atomically",
+  "sources": {
+    "google_play_supported_devices": {
+      "url": "https://support.google.com/googleplay/answer/1727131",
+      "retrieved_at": "2026-12-05",
+      "usage": "model code / marketing name cross-check"
+    },
+    "vendor_published_specs": {
+      "url": "https://www.gsmarena.com/",
+      "retrieved_at": "2026-12-05",
+      "usage": "screen, battery, SoC, memory reference"
+    },
+    "android_build_numbers": {
+      "url": "https://source.android.com/docs/setup/reference/build-numbers",
+      "retrieved_at": "2026-12-05",
+      "usage": "Android build id format"
+    }
+  },
+  "devices": [
+    {
+      "device_trait": "KB2000",
+      "device_brand": "OnePlus",
+      "model_name": "OnePlus 8T",
+      "release_year": 2020,
+      "screen_width": 1080,
+      "screen_height": 2400,
+      "screen_ppi": 402,
+      "screen_dpi": 420,
+      "screen_density": 2.625,
+      "battery_mah": 4500,
+      "soc": "SM8250",
+      "ram_gb": 12,
+      "storage_gb": 256,
+      "android_version": "14",
+      "build_id": "UKQ1.230924.001",
+      "weight": 4,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "PJD110",
+      "device_brand": "OnePlus",
+      "model_name": "OnePlus 12",
+      "release_year": 2024,
+      "screen_width": 1440,
+      "screen_height": 3168,
+      "screen_ppi": 510,
+      "screen_dpi": 560,
+      "screen_density": 3.5,
+      "battery_mah": 5400,
+      "soc": "SM8650",
+      "ram_gb": 16,
+      "storage_gb": 512,
+      "android_version": "14",
+      "build_id": "UKQ1.230924.001",
+      "weight": 4,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "PJE110",
+      "device_brand": "OnePlus",
+      "model_name": "OnePlus Ace 3",
+      "release_year": 2024,
+      "screen_width": 1264,
+      "screen_height": 2780,
+      "screen_ppi": 450,
+      "screen_dpi": 480,
+      "screen_density": 3.0,
+      "battery_mah": 5500,
+      "soc": "SM8550",
+      "ram_gb": 16,
+      "storage_gb": 512,
+      "android_version": "14",
+      "build_id": "UKQ1.230924.001",
+      "weight": 4,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "23127PN0CC",
+      "device_brand": "Xiaomi",
+      "model_name": "Xiaomi 14",
+      "release_year": 2023,
+      "screen_width": 1200,
+      "screen_height": 2670,
+      "screen_ppi": 460,
+      "screen_dpi": 480,
+      "screen_density": 3.0,
+      "battery_mah": 4610,
+      "soc": "SM8650",
+      "ram_gb": 12,
+      "storage_gb": 256,
+      "android_version": "14",
+      "build_id": "UKQ1.230917.001",
+      "weight": 6,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "24129PN74C",
+      "device_brand": "Xiaomi",
+      "model_name": "Xiaomi 15",
+      "release_year": 2024,
+      "screen_width": 1200,
+      "screen_height": 2670,
+      "screen_ppi": 460,
+      "screen_dpi": 480,
+      "screen_density": 3.0,
+      "battery_mah": 5400,
+      "soc": "SM8750",
+      "ram_gb": 12,
+      "storage_gb": 256,
+      "android_version": "15",
+      "build_id": "AP3A.240905.015",
+      "weight": 5,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "2211133C",
+      "device_brand": "Xiaomi",
+      "model_name": "Xiaomi 13",
+      "release_year": 2022,
+      "screen_width": 1080,
+      "screen_height": 2400,
+      "screen_ppi": 414,
+      "screen_dpi": 440,
+      "screen_density": 2.75,
+      "battery_mah": 4500,
+      "soc": "SM8550",
+      "ram_gb": 12,
+      "storage_gb": 256,
+      "android_version": "14",
+      "build_id": "UKQ1.230917.001",
+      "weight": 4,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "2311DRK48C",
+      "device_brand": "Redmi",
+      "model_name": "Redmi K70E",
+      "release_year": 2023,
+      "screen_width": 1220,
+      "screen_height": 2712,
+      "screen_ppi": 446,
+      "screen_dpi": 480,
+      "screen_density": 3.0,
+      "battery_mah": 5500,
+      "soc": "MT6897",
+      "ram_gb": 12,
+      "storage_gb": 256,
+      "android_version": "14",
+      "build_id": "UKQ1.230917.001",
+      "weight": 7,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "23013RK75C",
+      "device_brand": "Redmi",
+      "model_name": "Redmi K60",
+      "release_year": 2022,
+      "screen_width": 1440,
+      "screen_height": 3200,
+      "screen_ppi": 526,
+      "screen_dpi": 560,
+      "screen_density": 3.5,
+      "battery_mah": 5500,
+      "soc": "SM8475",
+      "ram_gb": 12,
+      "storage_gb": 256,
+      "android_version": "14",
+      "build_id": "UKQ1.230917.001",
+      "weight": 5,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "BVL-AN00",
+      "device_brand": "HONOR",
+      "model_name": "HONOR Magic6",
+      "release_year": 2024,
+      "screen_width": 1264,
+      "screen_height": 2800,
+      "screen_ppi": 453,
+      "screen_dpi": 480,
+      "screen_density": 3.0,
+      "battery_mah": 5450,
+      "soc": "SM8650",
+      "ram_gb": 12,
+      "storage_gb": 256,
+      "android_version": "14",
+      "build_id": "UKQ1.230917.001",
+      "weight": 7,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "PGT-AN00",
+      "device_brand": "HONOR",
+      "model_name": "HONOR Magic5",
+      "release_year": 2023,
+      "screen_width": 1224,
+      "screen_height": 2688,
+      "screen_ppi": 431,
+      "screen_dpi": 480,
+      "screen_density": 3.0,
+      "battery_mah": 5100,
+      "soc": "SM8550",
+      "ram_gb": 12,
+      "storage_gb": 256,
+      "android_version": "14",
+      "build_id": "UKQ1.230917.001",
+      "weight": 5,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "REA-AN00",
+      "device_brand": "HONOR",
+      "model_name": "HONOR 90",
+      "release_year": 2023,
+      "screen_width": 1200,
+      "screen_height": 2664,
+      "screen_ppi": 437,
+      "screen_dpi": 480,
+      "screen_density": 3.0,
+      "battery_mah": 5000,
+      "soc": "SM7450",
+      "ram_gb": 12,
+      "storage_gb": 256,
+      "android_version": "13",
+      "build_id": "TKQ1.220829.002",
+      "weight": 4,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "ALY-AN00",
+      "device_brand": "HONOR",
+      "model_name": "HONOR X50",
+      "release_year": 2023,
+      "screen_width": 1080,
+      "screen_height": 2388,
+      "screen_ppi": 391,
+      "screen_dpi": 440,
+      "screen_density": 2.75,
+      "battery_mah": 5800,
+      "soc": "SM6450",
+      "ram_gb": 8,
+      "storage_gb": 256,
+      "android_version": "13",
+      "build_id": "TKQ1.220829.002",
+      "weight": 4,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "ALT-AL00",
+      "device_brand": "HUAWEI",
+      "model_name": "HUAWEI P60",
+      "release_year": 2023,
+      "screen_width": 1220,
+      "screen_height": 2700,
+      "screen_ppi": 444,
+      "screen_dpi": 480,
+      "screen_density": 3.0,
+      "battery_mah": 4815,
+      "soc": "SM8475",
+      "ram_gb": 8,
+      "storage_gb": 256,
+      "android_version": "13",
+      "build_id": "HUAWEIALT-AL00",
+      "weight": 4,
+      "sources": [
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "ALN-AL00",
+      "device_brand": "HUAWEI",
+      "model_name": "HUAWEI Mate 60 Pro",
+      "release_year": 2023,
+      "screen_width": 1260,
+      "screen_height": 2720,
+      "screen_ppi": 460,
+      "screen_dpi": 480,
+      "screen_density": 3.0,
+      "battery_mah": 5000,
+      "soc": "Kirin9000s",
+      "ram_gb": 12,
+      "storage_gb": 512,
+      "android_version": "12",
+      "build_id": "HUAWEIALN-AL00",
+      "weight": 4,
+      "sources": [
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "PJH110",
+      "device_brand": "OPPO",
+      "model_name": "OPPO Reno11",
+      "release_year": 2023,
+      "screen_width": 1080,
+      "screen_height": 2412,
+      "screen_ppi": 394,
+      "screen_dpi": 440,
+      "screen_density": 2.75,
+      "battery_mah": 5000,
+      "soc": "MT6896",
+      "ram_gb": 12,
+      "storage_gb": 256,
+      "android_version": "14",
+      "build_id": "UKQ1.230924.001",
+      "weight": 5,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "PHZ110",
+      "device_brand": "OPPO",
+      "model_name": "OPPO Find X7",
+      "release_year": 2024,
+      "screen_width": 1264,
+      "screen_height": 2780,
+      "screen_ppi": 450,
+      "screen_dpi": 480,
+      "screen_density": 3.0,
+      "battery_mah": 5000,
+      "soc": "MT6989",
+      "ram_gb": 12,
+      "storage_gb": 256,
+      "android_version": "14",
+      "build_id": "UKQ1.230924.001",
+      "weight": 3,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "PJB110",
+      "device_brand": "OPPO",
+      "model_name": "OPPO A2 5G",
+      "release_year": 2023,
+      "screen_width": 1080,
+      "screen_height": 2400,
+      "screen_ppi": 392,
+      "screen_dpi": 440,
+      "screen_density": 2.75,
+      "battery_mah": 5000,
+      "soc": "MT6833",
+      "ram_gb": 8,
+      "storage_gb": 256,
+      "android_version": "14",
+      "build_id": "UKQ1.230924.001",
+      "weight": 3,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "PD2309",
+      "device_brand": "vivo",
+      "model_name": "vivo X100",
+      "release_year": 2023,
+      "screen_width": 1260,
+      "screen_height": 2800,
+      "screen_ppi": 453,
+      "screen_dpi": 480,
+      "screen_density": 3.0,
+      "battery_mah": 5000,
+      "soc": "MT6989",
+      "ram_gb": 12,
+      "storage_gb": 256,
+      "android_version": "14",
+      "build_id": "UP1A.231005.007",
+      "weight": 5,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "V2304A",
+      "device_brand": "vivo",
+      "model_name": "iQOO 11S",
+      "release_year": 2023,
+      "screen_width": 1440,
+      "screen_height": 3200,
+      "screen_ppi": 517,
+      "screen_dpi": 560,
+      "screen_density": 3.5,
+      "battery_mah": 4700,
+      "soc": "SM8550",
+      "ram_gb": 12,
+      "storage_gb": 256,
+      "android_version": "14",
+      "build_id": "UP1A.231005.007",
+      "weight": 3,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "SM-S9210",
+      "device_brand": "samsung",
+      "model_name": "Samsung Galaxy S24",
+      "release_year": 2024,
+      "screen_width": 1080,
+      "screen_height": 2340,
+      "screen_ppi": 416,
+      "screen_dpi": 450,
+      "screen_density": 2.812,
+      "battery_mah": 4000,
+      "soc": "SM8650",
+      "ram_gb": 8,
+      "storage_gb": 256,
+      "android_version": "14",
+      "build_id": "UP1A.231005.007",
+      "weight": 3,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "SM-S911B",
+      "device_brand": "samsung",
+      "model_name": "Samsung Galaxy S23",
+      "release_year": 2023,
+      "screen_width": 1080,
+      "screen_height": 2340,
+      "screen_ppi": 425,
+      "screen_dpi": 450,
+      "screen_density": 2.812,
+      "battery_mah": 3900,
+      "soc": "SM8550",
+      "ram_gb": 8,
+      "storage_gb": 256,
+      "android_version": "14",
+      "build_id": "UP1A.231005.007",
+      "weight": 2,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "SM-A5560",
+      "device_brand": "samsung",
+      "model_name": "Samsung Galaxy A55",
+      "release_year": 2024,
+      "screen_width": 1080,
+      "screen_height": 2340,
+      "screen_ppi": 390,
+      "screen_dpi": 450,
+      "screen_density": 2.812,
+      "battery_mah": 5000,
+      "soc": "Exynos1480",
+      "ram_gb": 8,
+      "storage_gb": 256,
+      "android_version": "14",
+      "build_id": "UP1A.231005.007",
+      "weight": 2,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "Pixel 7",
+      "device_brand": "Google",
+      "model_name": "Google Pixel 7",
+      "release_year": 2022,
+      "screen_width": 1080,
+      "screen_height": 2400,
+      "screen_ppi": 416,
+      "screen_dpi": 420,
+      "screen_density": 2.625,
+      "battery_mah": 4355,
+      "soc": "Tensor G2",
+      "ram_gb": 8,
+      "storage_gb": 128,
+      "android_version": "14",
+      "build_id": "AP2A.240905.003",
+      "weight": 1,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "Pixel 8",
+      "device_brand": "Google",
+      "model_name": "Google Pixel 8",
+      "release_year": 2023,
+      "screen_width": 1080,
+      "screen_height": 2400,
+      "screen_ppi": 428,
+      "screen_dpi": 420,
+      "screen_density": 2.625,
+      "battery_mah": 4575,
+      "soc": "Tensor G3",
+      "ram_gb": 8,
+      "storage_gb": 128,
+      "android_version": "14",
+      "build_id": "AP2A.240905.003",
+      "weight": 1,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    },
+    {
+      "device_trait": "Pixel 6",
+      "device_brand": "Google",
+      "model_name": "Google Pixel 6",
+      "release_year": 2021,
+      "screen_width": 1080,
+      "screen_height": 2400,
+      "screen_ppi": 411,
+      "screen_dpi": 420,
+      "screen_density": 2.625,
+      "battery_mah": 4614,
+      "soc": "Tensor G1",
+      "ram_gb": 8,
+      "storage_gb": 128,
+      "android_version": "14",
+      "build_id": "AP2A.240805.005",
+      "weight": 1,
+      "sources": [
+        "google_play_supported_devices",
+        "vendor_published_specs"
+      ]
+    }
+  ]
+}

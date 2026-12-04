@@ -32,13 +32,30 @@ from captcha.models import parse_challenge, verify_succeeded  # noqa: E402
 from captcha.vlm import VlmConfig, local_config_path  # noqa: E402
 
 DEVICE = {
-    "a": "1", "bcn": "dewu", "dss": "1080,2400,3.0",
+    "a": "1", "bcn": "dewu",
     "bav": "5.83.0", "bcv": "1.3.1.250613", "webp": "1",
-    "dme": "KB2000", "dbra": "OnePlus", "nabi": "arm64-v8a", "dhw": "qcom",
+    "nabi": "arm64-v8a", "dhw": "qcom",
     "dsb": "4296", "iaid": "152ccbca2a112f3b", "mf": "3,1,0,0",
     "lism": "0", "lisr": "0", "lish": "0", "bssm": "",
     "dtu": "myapp", "lang": "zh", "platform": "android",
 }
+
+
+def device_from_profile(path):
+    """Build captcha device parameters from the actual install profile."""
+    prof = json.loads(Path(path).read_text(encoding="utf-8"))
+    from login572 import captcha_screen, hardware_hint
+
+    for key in ("device_trait", "device_brand", "soc", "uuid"):
+        if not prof.get(key):
+            raise SystemExit(f"设备画像缺少 {key}：{path}")
+    return {
+        "dme": prof["device_trait"],
+        "dbra": prof["device_brand"],
+        "dss": captcha_screen(prof),
+        "dhw": hardware_hint(prof["soc"]),
+        "iaid": prof["uuid"],
+    }
 
 
 def business(session, spu, sku):
@@ -138,7 +155,7 @@ def main():
     ap.add_argument("--spu", type=int, default=1237506)
     ap.add_argument("--sku", type=int, default=601597140)
     ap.add_argument("--vlm", choices=("auto", "off", "force"), default="auto")
-    ap.add_argument("--device", help="设备画像 JSON（默认内置 KB2000 1080x2400）")
+    ap.add_argument("--device", help="额外覆盖的 captcha 设备参数 JSON（可选）")
     ap.add_argument("--cool", type=int, default=0, help="开跑前先冷却多少秒")
     ap.add_argument("--retry-wait", default="0,60",
                     help="验证成功后重试业务的冷却序列（秒，逗号分隔），默认 0,60")
@@ -149,6 +166,7 @@ def main():
         print("[0] cool %ds" % a.cool)
         time.sleep(a.cool)
     device = dict(DEVICE)
+    device.update(device_from_profile(a.profile))
     if a.device:
         device.update(json.loads(Path(a.device).read_text(encoding="utf-8")))
     session = load_session(a.session, a.profile)

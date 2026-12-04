@@ -1,11 +1,16 @@
-"""Regression tests for crash-isolated SK minting."""
+"""Regression tests for crash-isolated SK minting and identity rotation."""
 from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 
 def test_frozen_mint_uses_child_process_and_reads_result(monkeypatch, tmp_path):
@@ -46,36 +51,6 @@ def test_frozen_mint_child_crash_returns_empty_instead_of_raising(monkeypatch, t
     assert identity.mint_sk() == ""
 
 
-def test_template_sk_has_builtin_fallback_without_device_file(monkeypatch, tmp_path):
-    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
-    monkeypatch.delenv("CPRICE_FALLBACK_SK", raising=False)
-    from backend import identity
-
-    sk = identity.template_sk()
-    assert sk == identity.GENERIC_FALLBACK_SK
-    assert len(sk) == 92
-
-
-def test_template_sk_does_not_read_stale_local_device_file(monkeypatch, tmp_path):
-    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
-    monkeypatch.delenv("CPRICE_FALLBACK_SK", raising=False)
-    local_profile = tmp_path / "device" / "device_profile.json"
-    local_profile.parent.mkdir(parents=True)
-    local_profile.write_text(json.dumps({"sk": "F" * 92}), encoding="utf-8")
-    from backend import identity
-
-    monkeypatch.setattr(identity, "app_root", lambda: tmp_path)
-    assert identity.template_sk() == identity.GENERIC_FALLBACK_SK
-
-
-def test_template_sk_can_be_overridden(monkeypatch, tmp_path):
-    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
-    monkeypatch.setenv("CPRICE_FALLBACK_SK", "E" * 92)
-    from backend import identity
-
-    assert identity.template_sk() == "E" * 92
-
-
 def test_frozen_mint_timeout_returns_empty(monkeypatch, tmp_path):
     monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("CPRICE_SK_MINT_TIMEOUT", "5")
@@ -90,37 +65,139 @@ def test_frozen_mint_timeout_returns_empty(monkeypatch, tmp_path):
     assert identity.mint_sk() == ""
 
 
-def test_device_reset_degrades_to_template_when_mint_crashes(monkeypatch, tmp_path):
+def test_no_embedded_fallback_sk_remains(monkeypatch, tmp_path):
     monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("CPRICE_FALLBACK_SK", "E" * 92)
     from backend import identity
 
-    class _Crashed:
-        returncode = -1073741819
-
-    monkeypatch.setattr(identity, "is_frozen", lambda: True)
-    monkeypatch.setattr(identity.subprocess, "run", lambda *a, **k: _Crashed())
-    monkeypatch.setattr(identity, "template_sk", lambda: "T" * 92)
-
-    prof = identity.ensure_profile(force=True)
-    assert prof["sk"] == "T" * 92
-    assert prof["sk_source"] == "template"
+    # The old shared/bootstrap token path must be gone completely.
+    for name in (
+        "GENERIC_FALLBACK_SK", "template_sk", "is_fallback_sk",
+        "profile_uses_fallback_sk", "upgrade_sk_if_needed",
+    ):
+        assert not hasattr(identity, name), name
 
 
-def test_device_reset_reports_template_fallback_without_crashing(monkeypatch, tmp_path):
+def test_device_reset_fails_without_writing_profile_when_mint_is_unavailable(
+        monkeypatch, tmp_path):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import identity
+    from backend.paths import profile_file
+
+    monkeypatch.setattr(identity, "mint_sk", lambda: "")
+
+    with pytest.raises(RuntimeError) as exc:
+        identity.ensure_profile(force=True)
+    assert "设备 SK 铸造失败" in str(exc.value)
+    assert "内置" not in str(exc.value)
+    assert not profile_file().exists()
+
+
+def _legacy_profile() -> dict:
+    return {
+        "uuid": "0123456789abcdef",
+        "oaid": "A" * 64,
+        "shumeiid_fingerprint": "B" * 48,
+        "shumeiid_ts": "20240101000000",
+        "shumeiid": "20240101000000" + "B" * 48,
+        "sk": "8" * 92,
+        "sk_source": "existing",
+        "device_trait": "KB2000",
+        "device_brand": "OnePlus",
+        "android_version": "14",
+        "build_id": "UKQ1.230924.001",
+        "identity_version": 1,
+        "first_install_time": 1700000000000,
+        "battery_level": 80.0,
+        "is_charging": 0,
+    }
+
+
+def test_legacy_profile_rotates_every_identity_field(monkeypatch, tmp_path):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import identity
+    from backend.paths import profile_file
+
+    old = _legacy_profile()
+    profile_file().write_text(json.dumps(old), encoding="utf-8")
+    monkeypatch.setattr(identity, "mint_sk", lambda: "M" * 92)
+
+    prof = identity.ensure_profile()
+    saved = json.loads(profile_file().read_text(encoding="utf-8"))
+
+    assert prof["identity_version"] == identity.IDENTITY_VERSION == 2
+    assert prof["uuid"] != old["uuid"]
+    assert prof["oaid"] != old["oaid"]
+    assert prof["shumeiid_fingerprint"] != old["shumeiid_fingerprint"]
+    assert prof["shumeiid"] != old["shumeiid"]
+    assert prof["shumeiid"] == prof["shumeiid_ts"] + prof["shumeiid_fingerprint"]
+    assert prof["sk"] == "M" * 92
+    assert prof["sk_source"] == "mint"
+    assert saved == prof
+    assert identity.profile_problems(saved) == []
+
+
+def test_shared_template_sk_is_dropped_by_full_rotation(monkeypatch, tmp_path):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import identity
+    from backend.paths import profile_file
+
+    attached_sk = (
+        "9U76DJ8Y72PwGWYOgnFrk8tuzpoxn2y5UI8qYrpTekfv0xAlSqKVtf670RTN3EZdI2e3"
+        "xMoM9yelrDqWv1Ohd6FpVj1y"
+    )
+    old = _legacy_profile()
+    old["sk"] = attached_sk
+    old["sk_source"] = "template"
+    profile_file().write_text(json.dumps(old), encoding="utf-8")
+    monkeypatch.setattr(identity, "mint_sk", lambda: "Q" * 92)
+
+    prof = identity.ensure_profile()
+    saved = json.loads(profile_file().read_text(encoding="utf-8"))
+    assert prof["sk"] == "Q" * 92
+    assert prof["sk_source"] == "mint"
+    assert saved["sk"] != attached_sk
+    assert saved["uuid"] != old["uuid"]
+    assert saved["oaid"] != old["oaid"]
+
+
+def test_device_reset_propagates_mint_failure(monkeypatch, tmp_path):
     monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
     from backend import dewu_bridge, identity
+    from backend.paths import session_file
 
-    class _Crashed:
-        returncode = -1073741819
+    session_file().write_text(
+        '{"phone":"13800138000","uuid":"0123456789abcdef"}', encoding="utf-8")
+    monkeypatch.setattr(identity, "mint_sk", lambda: "")
 
-    monkeypatch.setattr(identity, "is_frozen", lambda: True)
-    monkeypatch.setattr(identity.subprocess, "run", lambda *a, **k: _Crashed())
-    monkeypatch.setattr(identity, "template_sk", lambda: "T" * 92)
+    with pytest.raises(RuntimeError):
+        dewu_bridge.reset_device()
 
-    result = dewu_bridge.reset_device()
-    assert result["ok"] is True
-    assert result["device_sk_source"] == "template"
-    assert "内置 SK" in result["msg"]
+    # The old session is preserved for a retry; nothing was half-written.
+    assert "13800138000" in session_file().read_text(encoding="utf-8")
+
+
+def test_refresh_sk_after_403_updates_profile_and_session(monkeypatch, tmp_path):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import identity
+    from backend.paths import profile_file, session_file
+
+    prof = identity.new_profile()
+    prof["sk"] = "O" * 92
+    prof["sk_source"] = "mint"
+    prof["sk_issued_at"] = 1
+    profile_file().write_text(json.dumps(prof), encoding="utf-8")
+    session_file().write_text(
+        json.dumps({"uuid": prof["uuid"], "sk": "O" * 92}), encoding="utf-8")
+    monkeypatch.setattr(identity, "mint_sk", lambda: "N" * 92)
+
+    assert identity.refresh_sk("test-403") == "N" * 92
+    saved_prof = json.loads(profile_file().read_text(encoding="utf-8"))
+    saved_session = json.loads(session_file().read_text(encoding="utf-8"))
+    assert saved_prof["sk"] == "N" * 92
+    assert saved_prof["sk_refresh_reason"] == "test-403"
+    assert saved_session["sk"] == "N" * 92
+    assert saved_prof["uuid"] == prof["uuid"]
 
 
 def test_mint_result_file_round_trip(monkeypatch, tmp_path):
@@ -132,3 +209,32 @@ def test_mint_result_file_round_trip(monkeypatch, tmp_path):
     assert identity.write_mint_result(out) is True
     payload = json.loads(out.read_text(encoding="utf-8"))
     assert payload == {"ok": True, "sk": "B" * 92}
+
+
+def test_profile_problems_tolerates_non_string_shumeiid_ts(monkeypatch, tmp_path):
+    """A corrupt timestamp must be reported, never raise TypeError."""
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import identity
+
+    prof = identity.new_profile()
+    prof["sk"] = "Z" * 92
+    prof["sk_source"] = "mint"
+    prof["shumeiid_ts"] = 20240101000000  # numeric legacy corruption
+
+    problems = identity.profile_problems(prof)
+    assert "shumeiid_ts 格式不正确" in problems
+    assert "shumeiid 与时间戳/指纹不一致" in problems
+
+
+def test_ensure_profile_honours_explicit_catalog_model(monkeypatch, tmp_path):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import identity
+
+    spec = {d["device_trait"]: d for d in identity.catalog_devices()}["PJD110"]
+    monkeypatch.setattr(identity, "mint_sk", lambda: "5" * 92)
+
+    prof = identity.ensure_profile(force=True, spec=spec)
+    assert prof["device_trait"] == "PJD110"
+    assert prof["device_brand"] == "OnePlus"
+    assert prof["screen_width"] == spec["screen_width"]
+    assert identity.profile_problems(prof) == []

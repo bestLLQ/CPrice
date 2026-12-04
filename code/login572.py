@@ -51,6 +51,20 @@ from dewu572.native import encrypt, x32_suffix  # noqa: E402
 BASE = "https://app.dewu.com"
 SEND_PATH = "/api/v1/app/user/ice/user/sendCaptcha"
 LOGIN_PATH = "/api/v1/app/user_core/users/unionLogin"
+
+
+def default_data_dir():
+    """Where the desktop app keeps device_profile.json / session.json."""
+    env = (os.environ.get("CPRICE_DATA_DIR") or "").strip()
+    if env:
+        return Path(env)
+    try:
+        from platformdirs import user_data_dir
+        return Path(user_data_dir("CPrice", "CPrice"))
+    except Exception:
+        return ROOT / "5.72.0" / "device"
+
+
 VERSION = "5.72.0"
 APP_BUILD = "5.72.0.10"
 USERNAME_KEY = b"mobile0123456789"
@@ -116,6 +130,42 @@ def save_state(path, st):
         pass
 
 
+def _profile_required(profile, key):
+    value = profile.get(key)
+    if value is None or str(value).strip() == "":
+        raise ValueError(f"设备画像缺少 {key}，请点击“重建设备身份”重新生成")
+    return value
+
+
+def hardware_hint(soc):
+    """Map the catalog SoC / platform string to Dewu's ``dhw`` hint."""
+    name = str(soc or "").strip().lower()
+    if name.startswith(("sm", "msm", "sdm", "snapdragon", "qualcomm")):
+        return "qcom"
+    if name.startswith(("mt", "dimensity")):
+        return "mtk"
+    if name.startswith("exynos"):
+        return "exynos"
+    if name.startswith(("tensor", "google")):
+        return "google"
+    if name.startswith("kirin"):
+        return "kirin"
+    return ""
+
+
+def captcha_screen(profile):
+    """Return ``dss`` (w,h,density) for the captcha SDK from a profile."""
+    for key in ("screen_width", "screen_height", "screen_dpi"):
+        value = profile.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            raise ValueError(f"设备画像缺少 {key}，请点击“重建设备身份”重新生成")
+    density = profile.get("screen_density")
+    if isinstance(density, bool) or not isinstance(density, (int, float)):
+        density = round(float(profile["screen_dpi"]) / 160.0, 3)
+    return "%d,%d,%s" % (
+        int(profile["screen_width"]), int(profile["screen_height"]), density)
+
+
 def new_identity(profile):
     uuid = profile["uuid"]
     oaid = profile["oaid"]
@@ -128,15 +178,17 @@ def new_identity(profile):
         "uuid": uuid,
         "oaid": oaid,
         "sk": profile["sk"],
-        "shumeiid": new_shumeiid(fp),
+        # Reuse the install-local Shumei id (timestamp + fingerprint) so the
+        # device stays stable across restarts instead of getting a new ts.
+        "shumeiid": str(profile.get("shumeiid") or new_shumeiid(fp)),
         "skc": new_skc(21),
         "ltk_suffix": suffix,
         "adi": new_adi(),
         "edk": edk,
-        "device_trait": profile.get("device_trait", "KB2000"),
-        "device_brand": profile.get("device_brand", "OnePlus"),
-        "android_version": str(profile.get("android_version", "14")),
-        "build_id": profile.get("build_id", "UKQ1.230924.001"),
+        "device_trait": _profile_required(profile, "device_trait"),
+        "device_brand": _profile_required(profile, "device_brand"),
+        "android_version": str(_profile_required(profile, "android_version")),
+        "build_id": _profile_required(profile, "build_id"),
     }
 
 
@@ -335,11 +387,12 @@ def solve_485(sid, ident, ident_profile):
             "&& python -m playwright install chromium）"
         ) from exc
 
+    soc = str(_profile_required(ident_profile, "soc"))
     dev = {
-        "a": "1", "bcn": "dewu", "dss": "1080,2400,3.0",
+        "a": "1", "bcn": "dewu", "dss": captcha_screen(ident_profile),
         "bav": VERSION, "bcv": "1.3.1.250613", "webp": "1",
         "dme": ident["device_trait"], "dbra": ident["device_brand"],
-        "nabi": "arm64-v8a", "dhw": "qcom", "dsb": "4296",
+        "nabi": "arm64-v8a", "dhw": hardware_hint(soc), "dsb": "4296",
         "iaid": ident["uuid"], "mf": "3,1,0,0",
         "lism": "0", "lisr": "0", "lish": "0", "bssm": "",
         "dtu": "myapp", "lang": "zh", "platform": "android",
@@ -433,9 +486,10 @@ def main():
     ap.add_argument("--account", help="account.json（[{phone,password}]）")
     ap.add_argument("--cc", type=int, default=86)
     ap.add_argument("--code", default="")
-    ap.add_argument("--profile", default=str(ROOT / "5.72.0" / "device" / "device_profile.json"))
-    ap.add_argument("--state", default=str(ROOT / "5.72.0" / "device" / "login_state.json"))
-    ap.add_argument("--out", default=str(ROOT / "5.72.0" / "device" / "session.json"))
+    data = default_data_dir()
+    ap.add_argument("--profile", default=str(data / "device_profile.json"))
+    ap.add_argument("--state", default=str(data / "login_state.json"))
+    ap.add_argument("--out", default=str(data / "session.json"))
     ap.add_argument("--no-captcha", action="store_true", help="遇到 485 不自动过验证")
     ap.add_argument("--resend", action="store_true", help="485 通过后自动重发短信")
     a = ap.parse_args()

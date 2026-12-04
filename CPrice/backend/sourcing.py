@@ -46,6 +46,43 @@ def detect_overseas_region(channel_name: str, trade_type: Any = None) -> str:
     return ""
 
 
+_SOLD_SIZE_AT_END = re.compile(
+    r"((?:(?:US|UK|EU|CM)\s*)?\d{1,3}(?:[./]\d+)?(?:\s+\d/\d)?\s*(?:码|cm|mm)?"
+    r"|XXXXL|XXXL|XXL|XL|XS|XXS|XXXS|均一码|均码|FREE|F|L|M|S)\s*$",
+    re.IGNORECASE,
+)
+
+
+def parse_sold_size(properties_values: Any) -> str:
+    """Extract the size portion from last-sold ``propertiesValues``.
+
+    Dewu's field often contains the whole spec, e.g. ``白棕色 42.5`` or
+    ``黑色 XL``.  The detail modal should still show the full spec, but the
+    size filter must group all colours of ``42.5`` together.
+    """
+    text = str(properties_values or "").strip()
+    if not text:
+        return ""
+
+    labeled = re.search(
+        r"(?:尺码|尺寸|规格|size)\s*[:：/]?\s*"
+        r"([^,，;；|]+?)(?=\s*(?:颜色|色|款|规格|尺码)\s*[:：]|\s*[,，;；|]|$)",
+        text,
+        re.IGNORECASE,
+    )
+    if labeled:
+        candidate = labeled.group(1).strip()
+        if candidate:
+            return candidate
+
+    m = _SOLD_SIZE_AT_END.search(text)
+    if m:
+        return re.sub(r"\s+", " ", m.group(1).strip())
+
+    parts = [x for x in re.split(r"[\s,，/|;；]+", text) if x]
+    return parts[-1].strip() if parts else text
+
+
 def parse_time_ago_hours(text: str) -> float | None:
     """Parse Dewu relative/absolute time string into hours ago.
 
@@ -156,6 +193,24 @@ def parse_stock_limit(toast: str, num: Any, details_len: int, requested: int) ->
     return None
 
 
+def _parse_match_hours(text: str) -> int | None:
+    """Parse server match-time wording into hours.
+
+    Supported examples:
+    - 推荐出价¥3069，24小时内匹配成功
+    - 支付保证金后预计24小时匹配成功
+    - 预计1天匹配成功 / 预计5天内匹配成功
+    """
+    s = str(text or "")
+    m = re.search(r"(\d+)\s*小时(?:内)?[^，。；;]{0,12}?匹配", s)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"(\d+)\s*天(?:内)?[^，。；;]{0,12}?匹配", s)
+    if m:
+        return int(m.group(1)) * 24
+    return None
+
+
 def parse_bargain_estimate(sku_price_item: dict[str, Any]) -> dict[str, Any]:
     """Parse 24h match estimate and suggested bargain price from querySkuPriceList."""
     guide = sku_price_item.get("suggestPriceGuideInfoDTO") or {}
@@ -174,13 +229,9 @@ def parse_bargain_estimate(sku_price_item: dict[str, Any]) -> dict[str, Any]:
         if tiers and isinstance(tiers[0], dict):
             suggest_yuan = dewu_bridge._fen_to_yuan(tiers[0].get("price"))
 
-    # "预计24小时匹配成功" / "X小时内匹配成功" / "24小时内..."
-    match_hours = None
-    m = re.search(r"(\d+)\s*小时内?匹配", text)
-    if m:
-        match_hours = int(m.group(1))
-    elif "24小时内" in text and "匹配" in text:
-        match_hours = 24
+    # 文案可能是 "24小时内匹配成功"、"支付保证金后预计24小时匹配成功"、
+    # "预计1天匹配成功" 等。统一解析成小时，不能只匹配紧接着的"小时内"。
+    match_hours = _parse_match_hours(text)
     is_24h = bool(match_hours is not None and match_hours <= 24)
 
     return {
@@ -245,10 +296,12 @@ def fetch_sold_history_detail(spu_id: int, limit: int = 100, history_day: int = 
             continue
         time_text = str(row.get("formatTime") or "")
         create_time = str(row.get("createTime") or "")
+        spec = str(row.get("propertiesValues") or "").strip()
         records.append({
             "idx": idx,
             "price": dewu_bridge._fen_to_yuan(row.get("price")),
-            "size": str(row.get("propertiesValues") or ""),
+            "size": parse_sold_size(spec) or spec,
+            "spec": spec,
             "time_text": time_text,
             "create_time": create_time,
             "hours": parse_time_ago_hours(time_text) or parse_time_ago_hours(create_time),

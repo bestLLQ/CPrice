@@ -1,99 +1,72 @@
 #!/usr/bin/env python3
-"""一键生成全新的 5.72.0 设备参数（不联网、不发短信）。
+"""一键生成全新的 CPrice 设备身份（联网铸造 SK）。
 
 做的事：
-  1. 生成新的 uuid / OAID / shumeiid 指纹（机型默认 KB2000）
-  2. 用 sk_mint 铸一枚该设备的 SK
-  3. 写入 device/device_profile.json
-  4. 清空 device/login_state.json（下次登录会用全新 skc/adi/ltk/shumeiid）
-  5. 旧 session.json 归档到 device/sessions/，避免误用
+  1. 从 backend/device_catalog.json 选择一台完整真实机型
+  2. 全新生成 uuid / OAID / Shumei 指纹 / 首装时间 / 电池遥测
+  3. 在线铸造该设备专属 SK（失败则整体失败，不回退内置 SK）
+  4. 写入 device_profile.json，并清空旧登录会话
 
 用法：
-  python new_device.py
-  python new_device.py --model KB2000 --brand OnePlus --android 14 \
-      --build-id UKQ1.230924.001
+  python new_device.py                     # 按权重随机机型
+  python new_device.py --model PJD110     # 指定规格库中的机型
+  python new_device.py --data-dir D:\\tmp  # 指定输出目录
 """
 import argparse
 import json
-import subprocess
+import os
 import sys
-import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ROOT = Path("/Users/llq/开发/Project/Python/getMoney")
-SDK = ROOT / "6.3.0" / "dist" / "dewu_sdk_630"
-DEV = ROOT / "5.72.0" / "device"
-for p in (str(HERE), str(SDK)):
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
-from dewu.scripts.gen_device_profile import gen_profile  # noqa: E402
-
-
-def mint_sk():
-    ledger = Path("/tmp") / ("sk_mint_%d.jsonl" % int(time.time()))
-    cmd = [sys.executable, str(SDK / "sk_mint" / "mint.py"),
-           "--n", "1", "--ledger", str(ledger)]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
-    if proc.returncode != 0 or not ledger.is_file():
-        raise SystemExit("sk_mint 失败:\n%s\n%s" % (proc.stdout[-500:], proc.stderr[-500:]))
-    line = ledger.read_text(encoding="utf-8").splitlines()[0]
-    rec = json.loads(line)
-    if rec.get("kind") != "MINT" or not rec.get("sk"):
-        raise SystemExit("sk_mint 未产出 MINT: %s" % line[:200])
-    return rec["sk"], rec
-
-
-def archive_session():
-    src = DEV / "session.json"
-    if not src.is_file():
-        return None
-    old = json.loads(src.read_text(encoding="utf-8"))
-    uuid = str(old.get("uuid") or "unknown")
-    dst_dir = DEV / "sessions"
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    dst = dst_dir / ("session_%s_%s.json" % (uuid, time.strftime("%Y%m%d_%H%M%S")))
-    dst.write_bytes(src.read_bytes())
-    src.unlink()
-    return dst
+_APP = HERE.parent
+if not (_APP / "backend" / "identity.py").is_file():
+    _APP = _APP / "CPrice"
+if str(_APP) not in sys.path:
+    sys.path.insert(0, str(_APP))
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="KB2000")
-    ap.add_argument("--brand", default="OnePlus")
-    ap.add_argument("--android", default="14")
-    ap.add_argument("--build-id", default="UKQ1.230924.001")
-    ap.add_argument("--profile", default=str(DEV / "device_profile.json"))
-    ap.add_argument("--state", default=str(DEV / "login_state.json"))
+    ap.add_argument("--model", help="规格库中的 device_trait（默认按权重随机）")
+    ap.add_argument("--data-dir", help="数据目录（默认 CPrice 用户数据目录）")
+    ap.add_argument("--json", action="store_true", help="输出完整 profile JSON")
     a = ap.parse_args()
 
-    DEV.mkdir(parents=True, exist_ok=True)
-    profile = gen_profile(
-        device_trait=a.model, device_brand=a.brand,
-        android_version=str(a.android), build_id=a.build_id,
-    )
-    sk, rec = mint_sk()
-    profile["sk"] = sk
-    Path(a.profile).write_text(json.dumps(profile, ensure_ascii=False, indent=2),
-                               encoding="utf-8")
-    Path(a.state).write_text("{}", encoding="utf-8")
-    old = archive_session()
+    if a.data_dir:
+        os.environ["CPRICE_DATA_DIR"] = str(Path(a.data_dir).expanduser())
 
-    print("=== 新设备参数 ===")
-    print("  uuid        :", profile["uuid"])
-    print("  oaid        :", profile["oaid"][:16] + "...")
-    print("  fingerprint :", profile["shumeiid_fingerprint"])
-    print("  sk          :", sk[:20] + "...")
-    print("  sk_mint     :", rec.get("kind"), "http=%s code=%s" % (rec.get("http"), rec.get("c")))
-    print("  profile     :", a.profile)
-    print("  state       : 已清空")
-    if old:
-        print("  旧 session  : 已归档 ->", old)
-    print("\n下一步（新号登录）：")
-    print("  python login572.py send   --phone <新手机号>")
-    print("  python login572.py submit --phone <新手机号> --code <验证码>")
+    from backend import identity
+    from backend.paths import data_dir, profile_file
+
+    spec = None
+    if a.model:
+        spec = {d["device_trait"]: d for d in identity.catalog_devices()}.get(a.model)
+        if spec is None:
+            known = ", ".join(sorted(d["device_trait"] for d in identity.catalog_devices()))
+            raise SystemExit("规格库中没有机型 %r。可选：%s" % (a.model, known))
+
+    # 先铸造 SK、成功后才落盘；失败时不会留下半成品身份。
+    prof = identity.ensure_profile(force=True, spec=spec)
+
+    sk = str(prof.get("sk") or "")
+    print("=== 新设备身份 ===")
+    print("  uuid        :", prof["uuid"])
+    print("  oaid        :", prof["oaid"][:16] + "...")
+    print("  shumeiid    :", prof["shumeiid"][:14] + "...")
+    print("  机型        :", prof.get("device_brand"), prof.get("device_trait"))
+    print("  系统        : Android", prof.get("android_version"),
+          "/", prof.get("build_id"))
+    print("  屏幕        : %sx%s @ %s dpi" % (
+        prof.get("screen_width"), prof.get("screen_height"), prof.get("screen_dpi")))
+    print("  SoC/内存    :", prof.get("soc"), "%sGB/%sGB" % (
+        prof.get("ram_gb"), prof.get("storage_gb")))
+    print("  SK          :", sk[:20] + "..." if sk else "（缺失）")
+    print("  数据目录    :", data_dir())
+    print("  profile     :", profile_file())
+    if a.json:
+        print(json.dumps(prof, ensure_ascii=False, indent=2))
+    print("\n下一步：打开 CPrice 重新登录即可（旧会话已清空）。")
     return 0
 
 

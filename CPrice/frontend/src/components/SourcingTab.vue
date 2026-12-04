@@ -228,12 +228,16 @@
                 <div v-if="r.bargain_suggest && r.dom_buy_1st" style="color: #0f766e">
                   较第1件省 ¥{{ (r.dom_buy_1st - r.bargain_suggest).toFixed(0) }}
                 </div>
-                <div v-if="r.match_hours !== null && r.match_hours !== undefined">
+                <div v-if="r.bargain_estimate">
+                  <span class="badge" :class="{ off: r.match_hours !== null && r.match_hours > 24 }">
+                    {{ r.bargain_estimate }}
+                  </span>
+                </div>
+                <div v-else-if="r.match_hours !== null && r.match_hours !== undefined">
                   <span class="badge" :class="{ off: r.match_hours > 24 }">
                     预计 {{ r.match_hours }} 小时匹配
                   </span>
                 </div>
-                <div v-else-if="r.bargain_estimate" style="color: #6b7280">{{ r.bargain_estimate }}</div>
                 <div v-if="!r.bargain_suggest" style="color: #9ca3af">-</div>
               </td>
               <td class="col-spread nw" style="font-size: 12px; line-height: 1.6">
@@ -303,6 +307,16 @@
             <span class="badge">历史最低 {{ fmtPrice(soldModal.hist_min) }}</span>
             <span class="badge">历史均价 {{ fmtPrice(soldModal.hist_avg) }}</span>
             <span class="badge">近30天最低 {{ fmtPrice(soldModal.low_30d) }}</span>
+            <label style="display: inline-flex; align-items: center; gap: 6px; margin-left: auto; font-size: 12px; color: #374151">
+              尺码筛选：
+              <select v-model="soldSizeFilter" style="min-width: 150px">
+                <option value="">全部尺码（{{ soldModal.records.length }}）</option>
+                <option v-for="opt in soldSizeOptions" :key="opt.size" :value="opt.size">
+                  {{ opt.size }}（{{ opt.count }}）
+                </option>
+              </select>
+            </label>
+            <span v-if="soldSizeFilter" class="badge">当前尺码 {{ filteredSoldRecords.length }} 件</span>
           </div>
 
           <div style="padding: 10px 16px 0">
@@ -331,10 +345,10 @@
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="rec in soldModal.records" :key="rec.idx">
+                <tr v-for="rec in filteredSoldRecords" :key="rec.idx">
                   <td style="color: #6b7280">{{ rec.idx }}</td>
                   <td><b>{{ fmtPrice(rec.price) }}</b></td>
-                  <td style="max-width: 280px">{{ rec.size }}</td>
+                  <td style="max-width: 280px">{{ rec.spec || rec.size }}</td>
                   <td>
                     {{ rec.time_text || '-' }}
                     <div style="font-size: 11px; color: #9ca3af">{{ rec.create_time }}</div>
@@ -354,8 +368,10 @@
                     </div>
                   </td>
                 </tr>
-                <tr v-if="!soldModal.records.length">
-                  <td colspan="6" style="text-align: center; color: #9ca3af; padding: 24px">暂无成交明细</td>
+                <tr v-if="!filteredSoldRecords.length">
+                  <td colspan="6" style="text-align: center; color: #9ca3af; padding: 24px">
+                    {{ soldSizeFilter ? '当前尺码暂无成交' : '暂无成交明细' }}
+                  </td>
                 </tr>
               </tbody>
             </table>
@@ -380,6 +396,7 @@ const task = ref(null)
 const rawItems = ref([])
 const refreshingHistory = ref(false)
 const soldModal = ref({ open: false, loading: false, error: '', spuId: 0, title: '', records: [], trend: [] })
+const soldSizeFilter = ref('')
 let pollTimer = null
 
 // Filters
@@ -406,6 +423,18 @@ const progressPct = computed(() => {
 })
 const exportUrl = computed(() => (task.value?.id ? `/api/sourcing/export?task_id=${task.value.id}` : '/api/sourcing/export'))
 const uniqueSpus = computed(() => new Set(rawItems.value.map((r) => r.spu_id).filter(Boolean)).size)
+const soldSizeOptions = computed(() => {
+  const counts = new Map()
+  for (const rec of soldModal.value.records) {
+    const size = String(rec.size || '').trim() || '未知尺码'
+    counts.set(size, (counts.get(size) || 0) + 1)
+  }
+  return Array.from(counts, ([size, count]) => ({ size, count }))
+})
+const filteredSoldRecords = computed(() => {
+  if (!soldSizeFilter.value) return soldModal.value.records
+  return soldModal.value.records.filter((rec) => (String(rec.size || '').trim() || '未知尺码') === soldSizeFilter.value)
+})
 const trendMin = computed(() => (soldModal.value.trend.length ? Math.min(...soldModal.value.trend.map((p) => p.price)) : null))
 const trendMax = computed(() => (soldModal.value.trend.length ? Math.max(...soldModal.value.trend.map((p) => p.price)) : null))
 const trendPoints = computed(() => {
@@ -576,6 +605,7 @@ async function refreshHistory(spuId = null) {
 }
 
 async function openSoldModal(r) {
+  soldSizeFilter.value = ''
   soldModal.value = {
     open: true, loading: true, error: '', spuId: r.spu_id, title: r.title || '',
     records: [], trend: [],
@@ -599,6 +629,7 @@ async function openSoldModal(r) {
 
 function closeSoldModal() {
   soldModal.value.open = false
+  soldSizeFilter.value = ''
 }
 
 function onEsc(e) {

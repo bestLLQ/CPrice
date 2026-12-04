@@ -258,7 +258,9 @@ def _device_fields() -> dict[str, Any]:
     return {
         "device_ready": True,
         "device_model": info.get("device_trait", ""),
+        "device_model_name": info.get("model_name", ""),
         "device_brand": info.get("device_brand", ""),
+        "android_version": info.get("android_version", ""),
         "device_sk_source": info.get("sk_source", ""),
         "uuid_prefix": info.get("uuid_prefix", ""),
         "sk_prefix": info.get("sk_prefix", ""),
@@ -335,11 +337,11 @@ def reset_device() -> dict[str, Any]:
         state["phone"] = phone
     login572.save_state(str(sf), state)
     status = auth_status()
-    if status.get("device_sk_source") == "mint":
-        msg = "已生成全新的设备身份与 SK，请重新登录"
-    else:
-        msg = "设备身份已重建，但新 SK 铸造失败，已使用内置 SK，请检查网络后重试"
-    return {"ok": True, "msg": msg, **status}
+    return {
+        "ok": True,
+        "msg": "已生成全新的设备身份（uuid/OAID/Shumei/机型/SK）与登录会话，请重新登录",
+        **status,
+    }
 
 
 def logout() -> None:
@@ -384,11 +386,39 @@ def _handle_485_and_retry(result: Any, state: dict[str, Any], prof: dict[str, An
     return _response_body(retry_fn())
 
 
+def _handle_403_and_retry(result: Any, state: dict[str, Any],
+                          prof: dict[str, Any], retry_fn):
+    """On HTTP 403 mint a fresh SK for this device identity.
+
+    ``login572`` may return either a dict or ``(status, body, headers)``;
+    normalize first or tuple responses crash before the status is checked.
+    """
+    resp = _response_body(result)
+    if _response_status(resp) != 403:
+        return resp
+    from . import identity
+
+    sk = identity.refresh_sk("login-403")
+    if not sk:
+        return resp
+    state["sk"] = sk
+    prof["sk"] = sk
+    prof["sk_source"] = "mint"
+    import login572
+
+    try:
+        login572.save_state(str(session_file()), state)
+    except Exception:
+        pass
+    return _response_body(retry_fn())
+
+
 def send_sms_code(phone: str) -> dict[str, Any]:
     import login572
 
     state, prof = _load_or_init_identity()
     resp = login572.send_captcha(state, phone)
+    resp = _handle_403_and_retry(resp, state, prof, lambda: login572.send_captcha(state, phone))
     resp = _handle_485_and_retry(resp, state, prof, lambda: login572.send_captcha(state, phone))
     ok = _response_status(resp) in (None, 200) and str(resp.get("code")) == "200"
     return {"ok": ok, "code": resp.get("code"), "msg": resp.get("msg") or ("发送成功" if ok else "发送失败"), "raw": resp}
@@ -399,6 +429,7 @@ def login_sms(phone: str, code: str) -> dict[str, Any]:
 
     state, prof = _load_or_init_identity()
     resp = login572.union_login(state, phone, code)
+    resp = _handle_403_and_retry(resp, state, prof, lambda: login572.union_login(state, phone, code))
     resp = _handle_485_and_retry(resp, state, prof, lambda: login572.union_login(state, phone, code))
     ok = _login_ok(resp)
     if ok:
@@ -416,6 +447,7 @@ def login_password(phone: str, password: str) -> dict[str, Any]:
 
     state, prof = _load_or_init_identity()
     resp = login572.union_login_pwd(state, phone, password)
+    resp = _handle_403_and_retry(resp, state, prof, lambda: login572.union_login_pwd(state, phone, password))
     resp = _handle_485_and_retry(resp, state, prof, lambda: login572.union_login_pwd(state, phone, password))
     ok = _login_ok(resp)
     if ok:
@@ -465,13 +497,29 @@ def _apply_pacing() -> float:
     return gap
 
 
+def _recover_device_sk() -> str:
+    """Mint a fresh SK after HTTP 403 (called from the protocol layer)."""
+    from . import identity
+
+    return identity.refresh_sk("http-403")
+
+
 def get_session():
-    from dewu572.client import Session
+    from dewu572 import client as client_mod
+
+    # 403 时自动为当前设备重铸 SK 并重试一次。
+    client_mod.set_device_recovery(_recover_device_sk)
+    Session = client_mod.Session
 
     st = auth_status()
     if not st["logged_in"]:
         raise RuntimeError("请先登录得物账号")
     _ensure_profile()
+    # Legacy profiles are rotated here; the old session identity is cleared at
+    # the same time, so re-check before reading session.json.
+    st = auth_status()
+    if not st["logged_in"]:
+        raise RuntimeError("设备身份已更新，请重新登录")
     _apply_pacing()
     return Session.from_device(str(session_file()), str(profile_file()))
 

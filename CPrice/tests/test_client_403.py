@@ -88,6 +88,42 @@ def test_call_cools_down_and_retries_403_once(monkeypatch):
     assert result["body"]["code"] == 200
 
 
+def test_call_refreshes_sk_and_retries_403(monkeypatch):
+    """HTTP 403 触发一次设备 SK 恢复，并用新 SK 重试。"""
+    from dewu572 import client
+
+    monkeypatch.setenv("CPRICE_MIN_REQUEST_INTERVAL", "0")
+    monkeypatch.setenv("CPRICE_403_COOLDOWN", "0")
+    client.PACER.reset()
+    client.set_device_recovery(lambda: "N" * 92)
+    client._device_recovery_at = 0.0
+    responses = [
+        (403, '{"code":403,"msg":"当前设备环境存在异常"}'.encode("utf-8")),
+        (200, b'{"code":200,"data":{"ok":true}}'),
+    ]
+    sk_seen = []
+
+    def fake_post(self, path, body, **kwargs):
+        sk_seen.append(self.headers.get("SK"))
+        return responses.pop(0)
+
+    monkeypatch.setattr(client.Session, "post", fake_post)
+    monkeypatch.setattr(client, "decrypt_response",
+                        lambda raw: (json.loads(raw), "json"))
+    try:
+        session = client.Session(jwt_uuid="a" * 32)
+        session.headers["SK"] = "O" * 92
+        result = session.call("/api/test", {})
+    finally:
+        client.set_device_recovery(None)
+        client._device_recovery_at = 0.0
+        client.PACER.reset()
+
+    assert len(sk_seen) == 2
+    assert sk_seen == ["O" * 92, "N" * 92]
+    assert result["http"] == 200
+
+
 def test_from_device_reuses_skc_and_sends_cookie(monkeypatch, tmp_path):
     from dewu572 import client
 
@@ -99,10 +135,16 @@ def test_from_device_reuses_skc_and_sends_cookie(monkeypatch, tmp_path):
         "shumeiid": "20260101000000" + "d" * 48,
         "x_auth_token": token, "login_token": "login-token",
     }
+    from backend import identity
+
     sf = tmp_path / "session.json"
     pf = tmp_path / "device_profile.json"
+    profile = identity.new_profile()
+    profile["sk"] = "s" * 92
+    profile["sk_source"] = "mint"
+    profile["sk_issued_at"] = 1
     sf.write_text(json.dumps(session), encoding="utf-8")
-    pf.write_text(json.dumps({"device_trait": "KB2000"}), encoding="utf-8")
+    pf.write_text(json.dumps(profile), encoding="utf-8")
     s = client.Session.from_device(str(sf), str(pf))
     assert s.headers["skc"] == "c" * 21
     assert s.headers["Cookie"] == "duToken=login-token"

@@ -182,6 +182,19 @@ class RequestPacer:
 
 PACER = RequestPacer()
 
+# HTTP 403 时的设备恢复钩子（由 CPrice 后端注册）。
+# 403 很可能来自 SK 与本机指纹不匹配；
+# 钩子会重新铸造 SK 并返回给 Session 重试一次。
+_device_recovery = None
+_device_recovery_at = 0.0
+DEVICE_RECOVERY_COOLDOWN = 300.0
+
+
+def set_device_recovery(fn) -> None:
+    """Register ``fn() -> new_sk`` used once per cool-down on HTTP 403."""
+    global _device_recovery
+    _device_recovery = fn
+
 
 @dataclass
 class Session:
@@ -205,10 +218,18 @@ class Session:
         prof = {}
         if profile_path and os.path.exists(profile_path):
             prof = json.load(open(profile_path, encoding="utf-8"))
-        model = prof.get("device_trait", "KB2000")
-        brand = prof.get("device_brand", "OnePlus")
-        android = str(prof.get("android_version", "14"))
-        build = prof.get("build_id", "UKQ1.230924.001")
+        def _required(key):
+            value = str(prof.get(key) or "").strip()
+            if not value:
+                raise RuntimeError(
+                    f"设备画像缺少 {key}，请点击“重建设备身份”重新生成"
+                )
+            return value
+
+        model = _required("device_trait")
+        brand = _required("device_brand")
+        android = _required("android_version")
+        build = _required("build_id")
         uuid = st["uuid"]
         oaid = st.get("oaid", "")
         edk = bytes(b ^ 0x08 for b in (
@@ -241,7 +262,7 @@ class Session:
             "User-Agent": "duapp/5.72.0(android;%s)" % android,
             "X-Auth-Token": token,
             "isRoot": "0", "emu": "0", "isProxy": "0",
-            "SK": st.get("sk", ""),
+            "SK": prof.get("sk") or st.get("sk", ""),
             "edk": edk,
             "dps": "1", "sks": "1,adwx",
             "skc": skc,
@@ -331,6 +352,26 @@ class Session:
                 pass
         return status, raw
 
+    def _recover_device_sk(self) -> bool:
+        global _device_recovery_at
+        fn = _device_recovery
+        if not callable(fn):
+            return False
+        now = time.time()
+        if now - _device_recovery_at < DEVICE_RECOVERY_COOLDOWN:
+            return False
+        try:
+            sk = str(fn() or "").strip()
+        except Exception:  # noqa: BLE001 - recovery must never mask the 403
+            logger.exception("device SK recovery failed")
+            return False
+        if not sk:
+            return False
+        _device_recovery_at = now
+        self.headers["SK"] = sk
+        logger.warning("HTTP 403 -> refreshed device SK, retrying once")
+        return True
+
     def call(self, path: str, body: dict, encrypt: bool = True):
         timing = _timing_enabled()
         t_call = time.perf_counter()
@@ -367,10 +408,14 @@ class Session:
             check_banned(obj)
             kind_error = failure_kind(status, obj)
 
-            retryable = kind_error == "rate_limited" or (
-                status == 403 and kind_error not in ("banned", "device_rejected", "auth_expired")
-            )
+            # 403 先尝试换一个新铸造的 SK 再重试；BANNED/401 不重试。
+            recover_device = status == 403 and kind_error in ("forbidden", "device_rejected")
+            retryable = kind_error == "rate_limited" or recover_device
             if attempt == 0 and retryable:
+                if recover_device:
+                    # 重铸失败时也保留原来的“冷却后重试一次”，
+                    # 避免误伤纯网络/代理导致的 403。
+                    self._recover_device_sk()
                 PACER.cool_down()
                 continue
             break

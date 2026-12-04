@@ -1,6 +1,7 @@
 """Unit tests for CPrice backend core."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -291,12 +292,11 @@ def test_saved_session_is_readable_by_dewu_session(monkeypatch, tmp_path):
     monkeypatch.setattr(dewu_bridge, "_load_or_init_identity", lambda: (_base_auth_state(), {}))
     assert dewu_bridge.login_sms("13800138000", "1234")["ok"] is True
 
-    profile = {
-        "device_trait": "KB2000",
-        "device_brand": "OnePlus",
-        "android_version": "14",
-        "build_id": "UKQ1.230924.001",
-    }
+    from backend import identity, dewu_bridge as _bridge
+    profile = identity.new_profile()
+    profile["sk"] = "s" * 92
+    profile["sk_source"] = "mint"
+    profile["sk_issued_at"] = 1
     profile_path = tmp_path / "device_profile.json"
     profile_path.write_text(json.dumps(profile), encoding="utf-8")
 
@@ -520,6 +520,33 @@ def test_485_retry_keeps_response_headers(monkeypatch):
     assert result.headers["X-Auth-Token"] == "jwt-after-retry"
 
 
+def test_403_retry_unwraps_http_tuple(monkeypatch):
+    """login572 的 403 tuple 必须先归一化，再触发 SK 重铸与重试。"""
+    from backend import dewu_bridge, identity
+
+    monkeypatch.setattr(identity, "refresh_sk", lambda _reason="": "N" * 92)
+
+    class FakeLogin:
+        @staticmethod
+        def save_state(_path, _state):
+            return None
+
+    monkeypatch.setitem(sys.modules, "login572", FakeLogin)
+    state = {"sk": "O" * 92}
+    prof = {"sk": "O" * 92}
+    result = dewu_bridge._handle_403_and_retry(
+        (403, {"code": 403, "msg": "请求已拒绝"}, {}),
+        state,
+        prof,
+        lambda: (200, {"code": "200", "msg": "成功"}, {}),
+    )
+
+    assert result["code"] == "200"
+    assert result.http_status == 200
+    assert state["sk"] == "N" * 92
+    assert prof["sk"] == "N" * 92
+
+
 def test_485_retry_unwraps_http_tuple(monkeypatch):
     from backend import dewu_bridge
 
@@ -548,6 +575,7 @@ def test_sourcing_parsers():
     from backend.sourcing import (
         detect_overseas_region,
         parse_bargain_estimate,
+        parse_sold_size,
         parse_stock_limit,
         parse_time_ago_hours,
     )
@@ -562,6 +590,15 @@ def test_sourcing_parsers():
     assert parse_stock_limit("当前规格仅剩2件库存", 5, 5, 5) == 2
     assert parse_stock_limit("仅支持1件", 1, 1, 5) == 1
 
+    # last-sold-list propertiesValues = colour + size, not size alone.
+    assert parse_sold_size("白棕色 42.5") == "42.5"
+    assert parse_sold_size("白棕色 42.5 码") == "42.5 码"
+    assert parse_sold_size("黑色 XL") == "XL"
+    assert parse_sold_size("白色 均码") == "均码"
+    assert parse_sold_size("42 1/3") == "42 1/3"
+    assert parse_sold_size("US 9.5") == "US 9.5"
+    assert parse_sold_size("尺码:42.5 颜色:白棕色") == "42.5"
+
     est = parse_bargain_estimate({
         "suggestPriceGuideInfoDTO": {
             "suggestPrice": 306900,
@@ -573,6 +610,28 @@ def test_sourcing_parsers():
     })
     assert est["suggest_price"] == 3069.0
     assert est["is_24h_match"] is True
+    assert est["match_hours"] == 24
+
+    # Regression: "预计24小时匹配成功" does not contain the contiguous
+    # "小时内匹配" used by the old regex, but is still a 24h match.
+    cases = [
+        ("支付保证金后预计24小时匹配成功", 24),
+        ("推荐出价¥3069，24小时匹配成功", 24),
+        ("预计1天匹配成功", 24),
+        ("预计5天匹配成功", 120),
+        ("预计22天匹配成功", 528),
+    ]
+    for text, expected_hours in cases:
+        item = parse_bargain_estimate({
+            "suggestPriceGuideInfoDTO": {
+                "suggestPrice": 306900,
+                "specialPriceDescribes": [
+                    {"guideType": 2, "specialPriceDescribe": text},
+                ],
+            },
+        })
+        assert item["match_hours"] == expected_hours, text
+        assert item["is_24h_match"] is (expected_hours <= 24), text
 
 
 def test_last_sold_list_cursor_must_be_empty_string():
@@ -667,34 +726,56 @@ def test_first_run_device_identity_is_generated_once(tmp_path, monkeypatch):
     assert p1["shumeiid"] == p1["shumeiid_ts"] + p1["shumeiid_fingerprint"]
     assert p1["sk"] == "9" * 92
     assert p1["sk_source"] == "mint"
-    assert p1["device_trait"] and p1["device_brand"]
+    assert p1["identity_version"] == identity.IDENTITY_VERSION
+    assert identity.profile_problems(p1) == []
+
+    spec = {d["device_trait"]: d for d in identity.catalog_devices()}[p1["device_trait"]]
+    for key in identity.SPEC_FIELDS:
+        assert p1[key] == spec[key]
 
     p2 = identity.ensure_profile()
-    assert p2["uuid"] == p1["uuid"]
-    assert p2["oaid"] == p1["oaid"]
-    assert p2["sk"] == p1["sk"]
+    assert p2 == p1  # stable across normal restarts
 
     p3 = identity.ensure_profile(force=True)
     assert p3["uuid"] != p1["uuid"]
     assert p3["oaid"] != p1["oaid"]
+    assert p3["shumeiid"] != p1["shumeiid"]
     assert p3["sk"] == "9" * 92
 
 
-def test_legacy_profile_is_backfilled(tmp_path, monkeypatch):
+def test_legacy_profile_is_rotated_not_patched(tmp_path, monkeypatch):
     monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
     from backend import identity
     from backend.paths import profile_file
 
-    profile_file().write_text(
-        '{"uuid":"0123456789abcdef","oaid":"' + "A" * 64 + '","sk":"' + "8" * 92 + '"}',
-        encoding="utf-8",
-    )
+    old_uuid = "0123456789abcdef"
+    old_oaid = "A" * 64
+    old_fp = "B" * 48
+    profile_file().write_text(json.dumps({
+        "uuid": old_uuid,
+        "oaid": old_oaid,
+        "shumeiid_fingerprint": old_fp,
+        "shumeiid_ts": "20240101000000",
+        "shumeiid": "20240101000000" + old_fp,
+        "sk": "8" * 92,
+        "sk_source": "existing",
+        "device_trait": "KB2000",
+        "device_brand": "OnePlus",
+        "android_version": "14",
+        "build_id": "UKQ1.230924.001",
+        "identity_version": 1,
+    }), encoding="utf-8")
+    monkeypatch.setattr(identity, "mint_sk", lambda: "6" * 92)
+
     prof = identity.ensure_profile()
-    assert prof["shumeiid_fingerprint"]
-    assert prof["shumeiid"].endswith(prof["shumeiid_fingerprint"])
-    assert prof["device_trait"]
-    assert prof["sk_source"] == "existing"
-    assert prof["uuid"] == "0123456789abcdef"
+    assert prof["uuid"] != old_uuid
+    assert prof["oaid"] != old_oaid
+    assert prof["shumeiid_fingerprint"] != old_fp
+    assert prof["shumeiid"] != "20240101000000" + old_fp
+    assert prof["sk"] == "6" * 92
+    assert prof["sk_source"] == "mint"
+    assert prof["identity_version"] == 2
+    assert identity.profile_problems(prof) == []
 
 
 def test_auth_status_exposes_masked_device_and_reset_rotates(tmp_path, monkeypatch):
@@ -718,6 +799,7 @@ def test_auth_status_exposes_masked_device_and_reset_rotates(tmp_path, monkeypat
 
     res = dewu_bridge.reset_device()
     assert res["ok"] is True
+    assert res["device_sk_source"] == "mint"
     assert res["logged_in"] is False
     assert res["phone"] == "138****8000"
     assert res["uuid_prefix"] != prof["uuid"][:8]

@@ -13,6 +13,8 @@ _icon_icns = os.path.join(_root, "assets", "CPrice.icns")
 datas = [
     (os.path.join(_root, "frontend", "dist"), "frontend/dist"),
     (_code572, "code572"),
+    # Versioned real-device catalog (identity.py validates it at runtime).
+    (os.path.join(_root, "backend", "device_catalog.json"), "backend"),
     # identity.py loads the vendored minter from disk (import mint / lfgen);
     # keep the .py files and binary assets outside the PYZ archive.
     (os.path.join(_root, "backend", "sk_mint"), "backend/sk_mint"),

@@ -1,14 +1,15 @@
 """First-run device identity provisioning.
 
-Each fresh install gets a brand-new device identity (uuid / oaid / shumeiid
-fingerprint + device specs) and a freshly minted SK token, so multiple users
-never share one device fingerprint.  The minted identity is persisted in the
-user data dir and reused for later logins (device must stay stable for the
-login session, edk is derived from uuid+oaid).
+Every install owns one complete device identity: a real handset record from
+:file:`device_catalog.json`, a per-install ``uuid`` / OAID / Shumei fingerprint,
+battery + first-install telemetry, and an SK minted online for that identity.
+No shared/bootstrap SK is embedded in the application.
 
-SK minting needs network access to https://dav.dewu.com/call (one request per
-install).  If it fails we fall back to an embedded bootstrap SK, so first-run
-login does not depend on any pre-existing local device file.
+A profile is written only after the SK has been minted successfully.  Legacy
+profiles (``identity_version`` below :data:`IDENTITY_VERSION`) are never
+patched in place: rotating the identity generates *all* per-install fields
+again (uuid / OAID / fingerprint / shumeiid / SK), so an old fingerprint can
+never leak into the new device.
 """
 from __future__ import annotations
 
@@ -16,115 +17,178 @@ import importlib
 import json
 import logging
 import os
+import re
 import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from .paths import app_root, data_dir, is_frozen, profile_file
+from .paths import app_root, data_dir, is_frozen, profile_file, session_file
 
 logger = logging.getLogger(__name__)
 
 SK_MIN_LENGTH = 40
 SK_MINT_FLAG = "--mint-sk-json"
 SK_MINT_TIMEOUT = 60.0
+# HTTP 403 后重新铸造 SK 的最小间隔。403 常见于 SK 与设备指纹不匹配；
+# 自动重铸一次即可恢复，但绝不能在批量请求里反复铸造。
+SK_REFRESH_COOLDOWN = 300.0
 
-# Last-resort SK used when /call minting is unavailable and no local template
-# exists. This is a generic bootstrap token, not account/session identity.  It
-# keeps first-run login usable in offline/frozen environments while fresh
-# installs normally mint their own SK.
-GENERIC_FALLBACK_SK = (
-    "9U76DJ8Y72PwGWYOgnFrk8tuzpoxn2y5UI8qYrpTekfv0xAlSqKVtf670RTN3EZdI2e3"
-    "xMoM9yelrDqWv1Ohd6FpVj1y"
+# v2 = complete real-device record + install-local identity + online-minted SK.
+# v1 profiles kept uuid/oaid and were patched in place, which is exactly what
+# must not happen anymore.
+IDENTITY_VERSION = 2
+CATALOG_SCHEMA_VERSION = 1
+CATALOG_FILENAME = "device_catalog.json"
+
+_last_refresh_at: dict[str, float] = {}
+_catalog_lock = threading.Lock()
+_catalog_cache: dict[str, Any] | None = None
+_catalog_cache_key: tuple[str, float] | None = None
+
+# Fields copied atomically from one catalog record.  They must always agree
+# with each other; splicing values from different models is rejected.
+SPEC_FIELDS = (
+    "device_trait",
+    "device_brand",
+    "model_name",
+    "release_year",
+    "screen_width",
+    "screen_height",
+    "screen_ppi",
+    "screen_dpi",
+    "screen_density",
+    "battery_mah",
+    "soc",
+    "ram_gb",
+    "storage_gb",
+    "android_version",
+    "build_id",
 )
 
-# Curated, internally consistent device specs (screen / battery / SoC / RAM must
-# agree with the model, otherwise risk control sees an impossible device).
-DEVICE_SPECS: list[dict[str, Any]] = [
-    {
-        "device_trait": "KB2000", "device_brand": "OnePlus",
-        "model_name": "OnePlus 8T", "android_version": "14",
-        "build_id": "UKQ1.230924.001", "release_year": 2020,
-        "screen_width": 1080, "screen_height": 2400, "screen_dpi": 420,
-        "screen_density": 2.625, "screen_ppi": 402, "battery_mah": 4500,
-        "soc": "SM8250", "ram_gb": 12, "storage_gb": 256,
-    },
-    {
-        "device_trait": "PJD110", "device_brand": "OnePlus",
-        "model_name": "OnePlus 12", "android_version": "14",
-        "build_id": "UKQ1.231003.002", "release_year": 2024,
-        "screen_width": 1440, "screen_height": 3168, "screen_dpi": 560,
-        "screen_density": 3.5, "screen_ppi": 510, "battery_mah": 5400,
-        "soc": "SM8650", "ram_gb": 16, "storage_gb": 512,
-    },
-    {
-        "device_trait": "23127PN0CC", "device_brand": "Xiaomi",
-        "model_name": "Xiaomi 14", "android_version": "14",
-        "build_id": "UKQ1.230804.001", "release_year": 2023,
-        "screen_width": 1200, "screen_height": 2670, "screen_dpi": 480,
-        "screen_density": 3.0, "screen_ppi": 460, "battery_mah": 4610,
-        "soc": "SM8650", "ram_gb": 12, "storage_gb": 256,
-    },
-    {
-        "device_trait": "2211133C", "device_brand": "Xiaomi",
-        "model_name": "Xiaomi 13", "android_version": "14",
-        "build_id": "UKQ1.230804.001", "release_year": 2022,
-        "screen_width": 1080, "screen_height": 2400, "screen_dpi": 440,
-        "screen_density": 2.75, "screen_ppi": 419, "battery_mah": 4500,
-        "soc": "SM8550", "ram_gb": 8, "storage_gb": 256,
-    },
-    {
-        "device_trait": "23113RKC6C", "device_brand": "Redmi",
-        "model_name": "Redmi K70", "android_version": "14",
-        "build_id": "UKQ1.230804.001", "release_year": 2023,
-        "screen_width": 1440, "screen_height": 3200, "screen_dpi": 560,
-        "screen_density": 3.5, "screen_ppi": 526, "battery_mah": 5000,
-        "soc": "SM8550", "ram_gb": 12, "storage_gb": 256,
-    },
-    {
-        "device_trait": "SM-S911B", "device_brand": "samsung",
-        "model_name": "SM-S911B", "android_version": "14",
-        "build_id": "UP1A.231005.007", "release_year": 2023,
-        "screen_width": 1080, "screen_height": 2340, "screen_dpi": 450,
-        "screen_density": 2.8125, "screen_ppi": 425, "battery_mah": 3900,
-        "soc": "SM8550", "ram_gb": 8, "storage_gb": 256,
-    },
-    {
-        "device_trait": "SM-S921B", "device_brand": "samsung",
-        "model_name": "SM-S921B", "android_version": "14",
-        "build_id": "UP1A.231005.007", "release_year": 2024,
-        "screen_width": 1080, "screen_height": 2340, "screen_dpi": 450,
-        "screen_density": 2.8125, "screen_ppi": 416, "battery_mah": 4000,
-        "soc": "SM8650", "ram_gb": 8, "storage_gb": 256,
-    },
-    {
-        "device_trait": "Pixel 7", "device_brand": "Google",
-        "model_name": "Pixel 7", "android_version": "14",
-        "build_id": "AP2A.240905.003", "release_year": 2022,
-        "screen_width": 1080, "screen_height": 2400, "screen_dpi": 420,
-        "screen_density": 2.625, "screen_ppi": 416, "battery_mah": 4355,
-        "soc": "Tensor G2", "ram_gb": 8, "storage_gb": 128,
-    },
-    {
-        "device_trait": "Pixel 8", "device_brand": "Google",
-        "model_name": "Pixel 8", "android_version": "14",
-        "build_id": "AP2A.240905.003", "release_year": 2023,
-        "screen_width": 1080, "screen_height": 2400, "screen_dpi": 420,
-        "screen_density": 2.625, "screen_ppi": 428, "battery_mah": 4575,
-        "soc": "Tensor G3", "ram_gb": 8, "storage_gb": 128,
-    },
-    {
-        "device_trait": "BVL-AN00", "device_brand": "HONOR",
-        "model_name": "BVL-AN00", "android_version": "14",
-        "build_id": "HONORBVL-AN00 8.0.0.130", "release_year": 2024,
-        "screen_width": 1264, "screen_height": 2800, "screen_dpi": 480,
-        "screen_density": 3.0, "screen_ppi": 453, "battery_mah": 5450,
-        "soc": "SM8650", "ram_gb": 12, "storage_gb": 256,
-    },
-]
+_IDENTITY_HEX_FIELDS = {
+    "uuid": 16,
+    "oaid": 64,
+    "shumeiid_fingerprint": 48,
+}
+
+
+def _catalog_path() -> Path:
+    return app_root() / "backend" / CATALOG_FILENAME
+
+
+def _fail_catalog(path: Path, detail: str) -> RuntimeError:
+    return RuntimeError(
+        f"设备规格库不可用：{path}（{detail}）。"
+        "请重新安装完整程序或恢复 backend/device_catalog.json。"
+    )
+
+
+def _is_placeholder(value: Any) -> bool:
+    text = str(value or "").strip()
+    return (not text) or "<" in text or "YOUR_" in text or text.lower() in {
+        "unknown", "todo", "placeholder", "n/a",
+    }
+
+
+def _require_int(record: dict[str, Any], key: str, low: int, high: int,
+                 path: Path) -> None:
+    value = record.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _fail_catalog(path, f"{record.get('device_trait')!r} 的 {key} 必须是整数")
+    if not low <= value <= high:
+        raise _fail_catalog(path, f"{record.get('device_trait')!r} 的 {key}={value} 超出范围")
+
+
+def _validate_record(record: Any, path: Path, seen: set[str]) -> dict[str, Any]:
+    if not isinstance(record, dict):
+        raise _fail_catalog(path, "devices 中存在非对象记录")
+    for key in ("device_trait", "device_brand", "model_name", "android_version",
+                "build_id", "soc"):
+        value = record.get(key)
+        if not isinstance(value, str) or _is_placeholder(value):
+            raise _fail_catalog(path, f"字段 {key} 缺失或包含占位符")
+    trait = record["device_trait"]
+    if trait in seen:
+        raise _fail_catalog(path, f"device_trait 重复：{trait}")
+    seen.add(trait)
+
+    _require_int(record, "release_year", 2008, 2030, path)
+    _require_int(record, "screen_width", 320, 4320, path)
+    _require_int(record, "screen_height", 480, 10000, path)
+    _require_int(record, "screen_ppi", 100, 1200, path)
+    _require_int(record, "screen_dpi", 120, 1440, path)
+    _require_int(record, "battery_mah", 1000, 12000, path)
+    _require_int(record, "ram_gb", 2, 32, path)
+    _require_int(record, "storage_gb", 16, 2048, path)
+    _require_int(record, "weight", 1, 1000, path)
+
+    width = record["screen_width"]
+    height = record["screen_height"]
+    if height <= width:
+        raise _fail_catalog(path, f"{trait!r} 的屏幕宽高不是竖屏物理分辨率")
+    if not 1.5 <= height / width <= 2.6:
+        raise _fail_catalog(path, f"{trait!r} 的屏幕宽高比异常")
+    density = record.get("screen_density")
+    if isinstance(density, bool) or not isinstance(density, (int, float)):
+        raise _fail_catalog(path, f"{trait!r} 的 screen_density 必须是数字")
+    expected = round(record["screen_dpi"] / 160.0, 3)
+    if abs(float(density) - expected) > 0.011:
+        raise _fail_catalog(
+            path,
+            f"{trait!r} 的屏密度 {density} 与 dpi {record['screen_dpi']} 不一致"
+            f"（应为 {expected}）",
+        )
+    return record
+
+
+def load_device_catalog() -> dict[str, Any]:
+    """Load and validate the versioned real-device catalog (cached by mtime)."""
+    global _catalog_cache, _catalog_cache_key
+
+    path = _catalog_path()
+    try:
+        stat = path.stat()
+    except OSError as exc:
+        raise _fail_catalog(path, f"无法读取：{exc}") from exc
+    key = (str(path), stat.st_mtime)
+    with _catalog_lock:
+        if _catalog_cache is not None and _catalog_cache_key == key:
+            return _catalog_cache
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001 - surface a single clear error
+            raise _fail_catalog(path, f"JSON 解析失败：{exc}") from exc
+        if not isinstance(data, dict) or data.get("schema_version") != CATALOG_SCHEMA_VERSION:
+            raise _fail_catalog(path, "schema_version 不匹配")
+        devices = data.get("devices")
+        if not isinstance(devices, list) or len(devices) < 8:
+            raise _fail_catalog(path, "设备记录数量不足")
+        seen: set[str] = set()
+        for record in devices:
+            _validate_record(record, path, seen)
+        _catalog_cache = data
+        _catalog_cache_key = key
+        return data
+
+
+def catalog_devices() -> list[dict[str, Any]]:
+    return [dict(item) for item in load_device_catalog()["devices"]]
+
+
+def _weighted_choice() -> dict[str, Any]:
+    devices = load_device_catalog()["devices"]
+    total = sum(int(item.get("weight") or 1) for item in devices)
+    pick = secrets.randbelow(total)
+    for item in devices:
+        pick -= int(item.get("weight") or 1)
+        if pick < 0:
+            return dict(item)
+    return dict(devices[-1])
 
 
 def new_uuid() -> str:
@@ -139,82 +203,62 @@ def new_fingerprint() -> str:
     return secrets.token_bytes(24).hex()
 
 
+def _fresh_spec(spec: dict[str, Any] | None) -> dict[str, Any]:
+    if spec is None:
+        return _weighted_choice()
+    path = _catalog_path()
+    record = _validate_record(dict(spec), path, set())
+    return {key: record[key] for key in SPEC_FIELDS}
+
+
 def new_profile(spec: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Build a brand-new, internally consistent device profile (SK filled later)."""
-    spec = dict(spec or secrets.choice(DEVICE_SPECS))
-    now = time.time()
-    ts = time.strftime("%Y%m%d%H%M%S", time.localtime(now))
+    """Build a brand-new, internally consistent device profile (SK filled later).
+
+    ``spec`` is normally a record from the catalog.  Passing a partial or
+    cross-model record is rejected by :func:`_validate_record`.
+    """
+    chosen = _fresh_spec(spec)
+    now = int(time.time())
+
+    # Install happened in the last 30 days; the device SDK ran shortly after.
+    first_install = now - 3600 - secrets.randbelow(30 * 24 * 3600 - 3600)
+    shumei_epoch = min(now, first_install + 30 + secrets.randbelow(870))
+    shumei_ts = time.strftime("%Y%m%d%H%M%S", time.localtime(shumei_epoch))
     fp = new_fingerprint()
+
     prof: dict[str, Any] = {
         "uuid": new_uuid(),
         "oaid": new_oaid(),
         "shumeiid_fingerprint": fp,
-        "shumeiid_ts": ts,
-        "shumeiid": ts + fp,
-        "first_install_time": int((now - secrets.randbelow(20 * 24 * 3600)) * 1000),
-        "battery_level": round(35.0 + secrets.randbelow(610) / 10.0, 1),
+        "shumeiid_ts": shumei_ts,
+        "shumeiid": shumei_ts + fp,
+        "first_install_time": first_install * 1000,
+        "battery_level": round(25.0 + secrets.randbelow(750) / 10.0, 1),
         "is_charging": secrets.choice([0, 0, 0, 1]),
-        "battery_updated_at": int(now * 1000),
+        "battery_updated_at": now * 1000,
         "sk": "",
         "sk_source": "",
-        "created_at": int(now),
-        "identity_version": 1,
+        "sk_issued_at": 0,
+        "created_at": now,
+        "identity_version": IDENTITY_VERSION,
         "managed_by": "cprice",
+        "device_catalog_version": str(
+            load_device_catalog().get("catalog_version") or ""
+        ),
     }
-    prof.update(spec)
+    prof.update(chosen)
     return prof
 
 
+def _atomic_json_write(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def _write_profile(pf: Path, prof: dict[str, Any]) -> None:
-    pf.parent.mkdir(parents=True, exist_ok=True)
-    tmp = pf.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(prof, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, pf)
-
-
-def _normalize_profile(prof: dict[str, Any]) -> bool:
-    """Backfill fields used by login572 for profiles created by older builds."""
-    changed = False
-    fp = str(prof.get("shumeiid_fingerprint") or "")
-    shumeiid = str(prof.get("shumeiid") or "")
-    if not fp:
-        # shumeiid = 14-digit timestamp + 48-hex fingerprint
-        fp = shumeiid[14:] if len(shumeiid) >= 62 else new_fingerprint()
-        prof["shumeiid_fingerprint"] = fp
-        changed = True
-    if not shumeiid:
-        ts = str(prof.get("shumeiid_ts") or "")
-        if not ts:
-            ts = time.strftime("%Y%m%d%H%M%S", time.localtime())
-            prof["shumeiid_ts"] = ts
-        prof["shumeiid"] = ts + fp
-        changed = True
-    if not prof.get("shumeiid_ts"):
-        prof["shumeiid_ts"] = shumeiid[:14]
-        changed = True
-
-    # Older profiles may only carry uuid/oaid/sk.  Fill a coherent handset spec.
-    if not all(prof.get(k) for k in ("device_trait", "device_brand", "android_version", "build_id")):
-        spec = next(
-            (item for item in DEVICE_SPECS if item["device_trait"] == prof.get("device_trait")),
-            DEVICE_SPECS[0],
-        )
-        for k, v in spec.items():
-            if not prof.get(k):
-                prof[k] = v
-                changed = True
-
-    if prof.get("sk") and not prof.get("sk_source"):
-        # Legacy profile: we cannot prove whether this SK was minted or copied.
-        prof["sk_source"] = "existing"
-        changed = True
-    if prof.get("managed_by") != "cprice":
-        prof["managed_by"] = "cprice"
-        changed = True
-    if not prof.get("identity_version"):
-        prof["identity_version"] = 1
-        changed = True
-    return changed
+    _atomic_json_write(pf, prof)
 
 
 def _valid_sk(value: Any) -> str:
@@ -222,18 +266,74 @@ def _valid_sk(value: Any) -> str:
     return sk if len(sk) > SK_MIN_LENGTH and not any(ch.isspace() for ch in sk) else ""
 
 
-def template_sk() -> str:
-    """Return the explicit override or built-in bootstrap SK.
+def _is_hex(value: Any, length: int) -> bool:
+    return isinstance(value, str) and len(value) == length and bool(
+        re.fullmatch(r"[0-9a-fA-F]+", value)
+    )
 
-    Startup must not depend on any pre-existing local device data.  The
-    fallback is therefore embedded in the application: only an environment
-    variable can override it.  A missing/stale ``device_profile.json`` can
-    never block first-run provisioning.
-    """
-    env_sk = _valid_sk(os.environ.get("CPRICE_FALLBACK_SK"))
-    if env_sk:
-        return env_sk
-    return _valid_sk(GENERIC_FALLBACK_SK)
+
+def _catalog_by_trait() -> dict[str, dict[str, Any]]:
+    return {
+        str(item["device_trait"]): item
+        for item in load_device_catalog()["devices"]
+    }
+
+
+def profile_problems(prof: dict[str, Any] | None) -> list[str]:
+    """Return why *prof* cannot be reused; an empty list means it is stable."""
+    if not isinstance(prof, dict):
+        return ["profile 不是 JSON 对象"]
+    problems: list[str] = []
+    if prof.get("identity_version") != IDENTITY_VERSION:
+        problems.append("identity_version 不是当前版本")
+    if prof.get("managed_by") != "cprice":
+        problems.append("managed_by 不是 cprice")
+
+    for key, length in _IDENTITY_HEX_FIELDS.items():
+        if not _is_hex(prof.get(key), length):
+            problems.append(f"{key} 格式不正确")
+
+    shumeiid = prof.get("shumeiid")
+    fp = prof.get("shumeiid_fingerprint")
+    ts = prof.get("shumeiid_ts")
+    if not isinstance(ts, str) or not re.fullmatch(r"\d{14}", ts):
+        problems.append("shumeiid_ts 格式不正确")
+    if (
+        not isinstance(shumeiid, str)
+        or not isinstance(fp, str)
+        or not isinstance(ts, str)
+        or shumeiid != ts + fp
+    ):
+        problems.append("shumeiid 与时间戳/指纹不一致")
+
+    if not _valid_sk(prof.get("sk")) or prof.get("sk_source") != "mint":
+        problems.append("SK 不是本机在线铸造的令牌")
+
+    trait = str(prof.get("device_trait") or "")
+    spec = _catalog_by_trait().get(trait)
+    if spec is None:
+        problems.append(f"机型 {trait!r} 不在设备规格库中")
+    else:
+        for key in SPEC_FIELDS:
+            if prof.get(key) != spec.get(key):
+                problems.append(f"机型字段 {key} 与规格库不一致")
+                break
+
+    install = prof.get("first_install_time")
+    now_ms = int(time.time() * 1000)
+    if isinstance(install, bool) or not isinstance(install, int):
+        problems.append("first_install_time 缺失")
+    elif not 0 < install <= now_ms:
+        problems.append("first_install_time 超出范围")
+
+    battery = prof.get("battery_level")
+    if isinstance(battery, bool) or not isinstance(battery, (int, float)):
+        problems.append("battery_level 缺失")
+    elif not 0 <= float(battery) <= 100:
+        problems.append("battery_level 超出范围")
+    if prof.get("is_charging") not in (0, 1):
+        problems.append("is_charging 格式不正确")
+    return problems
 
 
 def _load_mint_module():
@@ -257,7 +357,7 @@ def mint_sk_inprocess() -> str:
         sk = _valid_sk(res.get("sk"))
         if res.get("http") == 200 and not res.get("sm") and sk:
             return sk
-    except Exception:  # noqa: BLE001 - mint failures must fall back to template SK
+    except Exception:  # noqa: BLE001 - mint failure must surface as an empty SK
         logger.exception("in-process SK mint failed")
         return ""
     return ""
@@ -299,7 +399,7 @@ def _mint_sk_subprocess() -> str:
         except subprocess.TimeoutExpired:
             logger.warning("SK mint child timed out after %.1fs", timeout)
             return ""
-        except Exception:  # noqa: BLE001 - launch failures also fall back
+        except Exception:  # noqa: BLE001 - launch failures also return empty
             logger.exception("could not launch SK mint child")
             return ""
 
@@ -342,45 +442,130 @@ def mint_sk() -> str:
 
 def _fresh_sk(prof: dict[str, Any]) -> str:
     sk = _valid_sk(mint_sk())
-    if sk:
-        prof["sk_source"] = "mint"
-        return sk
-    sk = template_sk()
-    prof["sk_source"] = "template" if sk else "none"
+    if not sk:
+        prof["sk_source"] = "none"
+        prof["sk_issued_at"] = 0
+        return ""
+    prof["sk"] = sk
+    prof["sk_source"] = "mint"
+    prof["sk_issued_at"] = int(time.time())
     return sk
 
 
-def ensure_profile(force: bool = False) -> dict[str, Any]:
-    """Return this install's device profile, creating + minting it on first run.
+def _sync_session_sk(sk: str, uuid: str) -> None:
+    """Keep session.json in sync when the SK belongs to its current identity."""
+    try:
+        sf = session_file()
+        if not sf.is_file():
+            return
+        state = json.loads(sf.read_text(encoding="utf-8"))
+        if not isinstance(state, dict) or str(state.get("uuid") or "") != uuid:
+            return
+        state["sk"] = sk
+        identity = state.get("identity")
+        if isinstance(identity, dict):
+            identity["sk"] = sk
+        _atomic_json_write(sf, state)
+    except Exception:  # noqa: BLE001 - session sync must never break recovery
+        logger.exception("could not sync SK into session.json")
 
-    Existing installations keep their uuid/oaid (and therefore their login
-    session).  Only a fresh install, a corrupt profile, or an explicit
-    ``force=True`` (the "重建设备身份" button) creates a brand-new identity.
+
+def _reset_session_identity() -> None:
+    """Drop identity-bound session fields after the profile was rotated.
+
+    Only the phone number is kept so the next login can reuse it.  This makes
+    sure the old ``uuid`` / ``oaid`` / ``shumeiid`` / ``skc`` never leak into a
+    request made with the new device profile.
+    """
+    sf = session_file()
+    if not sf.is_file():
+        return
+    try:
+        state = json.loads(sf.read_text(encoding="utf-8"))
+    except Exception:
+        state = {}
+    if not isinstance(state, dict):
+        state = {}
+    phone = str(state.get("phone") or "")
+    keep: dict[str, Any] = {"phone": phone} if phone else {}
+    try:
+        _atomic_json_write(sf, keep)
+    except Exception:  # noqa: BLE001 - profile rotation must still succeed
+        logger.exception("could not clear stale session identity")
+
+
+def refresh_sk(reason: str = "") -> str:
+    """Mint a new SK for the existing identity after an HTTP 403.
+
+    Returns the new SK, or "" when minting is unavailable or throttled.
+    """
+    now = time.time()
+    pf = profile_file()
+    key = str(pf)
+    if now - _last_refresh_at.get(key, 0.0) < SK_REFRESH_COOLDOWN:
+        return ""
+    _last_refresh_at[key] = now
+    try:
+        prof = json.loads(pf.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    if not isinstance(prof, dict) or not prof.get("uuid"):
+        return ""
+    old = _valid_sk(prof.get("sk"))
+    sk = _valid_sk(mint_sk())
+    if not sk or sk == old:
+        logger.warning("SK refresh failed (%s)", reason or "-")
+        return ""
+    prof["sk"] = sk
+    prof["sk_source"] = "mint"
+    prof["sk_issued_at"] = int(now)
+    prof["sk_refreshed_at"] = int(now)
+    prof["sk_refresh_reason"] = str(reason or "")[:60]
+    _write_profile(pf, prof)
+    _sync_session_sk(sk, str(prof.get("uuid") or ""))
+    logger.info("refreshed device SK (reason=%s)", reason or "-")
+    return sk
+
+
+def ensure_profile(force: bool = False,
+                   spec: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return this install's device profile, creating + minting it if needed.
+
+    A complete v2 profile with an online-minted SK is stable across restarts.
+    A legacy/corrupt/template profile, or ``force=True`` (the "重建设备身份"
+    button), creates a completely new identity: uuid, OAID, Shumei id, device
+    record, telemetry and SK are all regenerated.  The profile file is only
+    replaced after minting succeeds, so a network failure never leaves a
+    half-written or fallback identity behind.
     """
     pf = profile_file()
-    if pf.is_file() and not force:
+    if not force and pf.is_file():
         try:
             prof = json.loads(pf.read_text(encoding="utf-8"))
         except Exception:
-            prof = {}
-        if isinstance(prof, dict) and prof.get("uuid") and prof.get("oaid"):
-            changed = _normalize_profile(prof)
-            if not prof.get("sk") or len(str(prof.get("sk"))) <= 40:
-                prof["sk"] = _fresh_sk(prof)
-                changed = True
-            if changed:
-                _write_profile(pf, prof)
-            return prof
+            prof = None
+        problems = profile_problems(prof)
+        if not problems:
+            return prof  # type: ignore[return-value]
+        logger.warning("rotating device identity: %s", "; ".join(problems))
 
-    prof = new_profile()
-    prof["sk"] = _fresh_sk(prof)
-    if not prof["sk"]:
+    prof = new_profile(spec)
+    sk = _fresh_sk(prof)
+    if not sk:
         raise RuntimeError(
-            "设备 SK 初始化失败：/call 铸造不可用且未找到内置模板 SK。"
+            "设备 SK 铸造失败：无法连接 /call 或铸造服务暂不可用。"
             "请检查网络后重试，或点击“重建设备身份”。数据目录："
             f"{data_dir()}"
         )
+    # Mint first, persist second: no partial profile / embedded fallback.
     _write_profile(pf, prof)
+    _reset_session_identity()
+    logger.info(
+        "generated new device identity %s (%s %s)",
+        prof["uuid"],
+        prof.get("device_brand"),
+        prof.get("device_trait"),
+    )
     return prof
 
 
@@ -393,20 +578,29 @@ def profile_info() -> dict[str, str]:
         prof = json.loads(pf.read_text(encoding="utf-8"))
     except Exception:
         return {}
+    if not isinstance(prof, dict):
+        return {}
     sk = str(prof.get("sk") or "")
+    source = str(prof.get("sk_source") or ("mint" if sk else ""))
     return {
         "device_trait": str(prof.get("device_trait") or ""),
         "device_brand": str(prof.get("device_brand") or ""),
+        "model_name": str(prof.get("model_name") or ""),
+        "android_version": str(prof.get("android_version") or ""),
         "uuid": str(prof.get("uuid") or ""),
         "uuid_prefix": str(prof.get("uuid") or "")[:8],
         "sk_prefix": sk[:4],
-        "sk_source": str(prof.get("sk_source") or ("existing" if sk else "")),
+        "sk_source": source,
+        "sk_is_fallback": False,
+        "sk_issued_at": prof.get("sk_issued_at") or 0,
         "created_at": prof.get("created_at"),
+        "identity_version": prof.get("identity_version") or 0,
     }
 
 
 __all__ = [
-    "DEVICE_SPECS", "new_uuid", "new_oaid", "new_fingerprint", "new_profile",
-    "mint_sk", "mint_sk_inprocess", "write_mint_result", "template_sk",
-    "ensure_profile", "profile_info",
+    "IDENTITY_VERSION", "SPEC_FIELDS", "load_device_catalog", "catalog_devices",
+    "new_uuid", "new_oaid", "new_fingerprint", "new_profile",
+    "mint_sk", "mint_sk_inprocess", "write_mint_result",
+    "ensure_profile", "profile_info", "profile_problems", "refresh_sk",
 ]

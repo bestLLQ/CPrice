@@ -27,7 +27,7 @@
           <h3>1. 账号登录</h3>
           <div class="device-info">
             <div class="row" style="justify-content: space-between">
-              <span>当前设备：<b>{{ auth.device_model ? `${auth.device_brand} ${auth.device_model}` : '尚未生成' }}</b></span>
+              <span>当前设备：<b>{{ deviceLabel }}</b></span>
               <span v-if="auth.device_ready" class="badge">{{ skSourceLabel }}</span>
             </div>
             <div v-if="auth.device_ready" class="device-meta">
@@ -298,10 +298,18 @@ const authBusy = ref(false)
 const authMsg = ref('')
 const authOk = ref(true)
 const deviceBusy = ref(false)
+const deviceLabel = computed(() => {
+  const a = auth.value
+  if (!a.device_model) return '尚未生成'
+  const name = a.device_model_name
+  const base = `${a.device_brand || ''} ${name || a.device_model}`.trim()
+  const trait = name && name !== a.device_model ? ` (${a.device_model})` : ''
+  const ver = a.android_version ? ` · Android ${a.android_version}` : ''
+  return `${base}${trait}${ver}`
+})
+
 const skSourceLabel = computed(() => ({
   mint: 'SK 已在线铸造',
-  template: 'SK 使用内置模板',
-  existing: '已有设备身份',
   none: 'SK 未就绪',
 }[auth.value.device_sk_source] || 'SK 已就绪'))
 

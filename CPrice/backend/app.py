@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import inspect
 import io
 import logging
 import re
@@ -24,7 +25,13 @@ from .paths import frontend_dist_dir, image_cache_dir
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="CPrice", version="1.0.0")
+# CPrice 不依赖 OpenTelemetry。FastAPI 0.165 默认开启 telemetry，而新版
+# opentelemetry-api 的 get_logger() 签名不兼容，会让请求直接抛 TypeError。
+# 仅在当前 FastAPI 支持该参数时显式关闭，兼容项目声明的旧版本下限。
+_fastapi_kwargs: dict[str, Any] = {"title": "CPrice", "version": "1.0.0"}
+if "telemetry" in inspect.signature(FastAPI).parameters:
+    _fastapi_kwargs["telemetry"] = {"tracing": False, "metrics": False, "logs": False}
+app = FastAPI(**_fastapi_kwargs)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
