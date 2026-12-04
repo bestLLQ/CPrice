@@ -65,6 +65,7 @@ python run.py
 
 - 首次启动自动生成**全新设备身份**：`uuid`、`oaid`、`shumeiid` 指纹、完整机型规格
 - 通过 `backend/sk_mint` 联网铸造**全新 92 位 SK**（`sk_source=mint`），并派生 `skc / adi / ltk_suffix / edk`
+- 铸造不可用或 Windows 原生仿真子进程异常时，自动使用内置通用 bootstrap SK（`sk_source=template`），不会因缺少本机 `device_profile.json` 而无法启动
 - 已有完整 profile 会复用，不会破坏已登录状态；旧版本 profile 自动补齐字段
 - 登录卡片可查看脱敏设备信息；「重建设备身份」按钮会保留手机号、清除 token、换一套全新设备与 SK
 

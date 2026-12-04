@@ -32,6 +32,15 @@ SK_MIN_LENGTH = 40
 SK_MINT_FLAG = "--mint-sk-json"
 SK_MINT_TIMEOUT = 60.0
 
+# Last-resort SK used when /call minting is unavailable and no local template
+# exists. This is a generic bootstrap token, not account/session identity.  It
+# keeps first-run login usable in offline/frozen environments while fresh
+# installs normally mint their own SK.
+GENERIC_FALLBACK_SK = (
+    "9U76DJ8Y72PwGWYOgnFrk8tuzpoxn2y5UI8qYrpTekfv0xAlSqKVtf670RTN3EZdI2e3"
+    "xMoM9yelrDqWv1Ohd6FpVj1y"
+)
+
 # Curated, internally consistent device specs (screen / battery / SoC / RAM must
 # agree with the model, otherwise risk control sees an impossible device).
 DEVICE_SPECS: list[dict[str, Any]] = [
@@ -208,20 +217,34 @@ def _normalize_profile(prof: dict[str, Any]) -> bool:
     return changed
 
 
+def _valid_sk(value: Any) -> str:
+    sk = str(value or "").strip()
+    return sk if len(sk) > SK_MIN_LENGTH and not any(ch.isspace() for ch in sk) else ""
+
+
 def template_sk() -> str:
-    """SK from the bundled template profile (fallback when minting fails)."""
+    """Return an override/template SK, then the built-in bootstrap SK.
+
+    The bundled ``device_profile.json`` must never be required for startup:
+    device data is intentionally excluded from Git and may not exist in a
+    PyInstaller build.  Without the final built-in fallback, any Windows mint
+    failure leaves first-run users with no SK at all.
+    """
+    env_sk = _valid_sk(os.environ.get("CPRICE_FALLBACK_SK"))
+    if env_sk:
+        return env_sk
     for cand in (
         app_root() / "device" / "device_profile.json",
         app_root().parent / "device" / "device_profile.json",
     ):
         try:
             if cand.is_file():
-                sk = str(json.loads(cand.read_text(encoding="utf-8")).get("sk") or "")
-                if len(sk) > 40:
+                sk = _valid_sk(json.loads(cand.read_text(encoding="utf-8")).get("sk"))
+                if sk:
                     return sk
         except Exception:
             continue
-    return ""
+    return _valid_sk(GENERIC_FALLBACK_SK)
 
 
 def _load_mint_module():
@@ -231,11 +254,6 @@ def _load_mint_module():
     if str(sm_dir) not in sys.path:
         sys.path.insert(0, str(sm_dir))
     return importlib.import_module("mint")
-
-
-def _valid_sk(value: Any) -> str:
-    sk = str(value or "").strip()
-    return sk if len(sk) > SK_MIN_LENGTH and not any(ch.isspace() for ch in sk) else ""
 
 
 def mint_sk_inprocess() -> str:

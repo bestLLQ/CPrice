@@ -46,6 +46,24 @@ def test_frozen_mint_child_crash_returns_empty_instead_of_raising(monkeypatch, t
     assert identity.mint_sk() == ""
 
 
+def test_template_sk_has_builtin_fallback_without_device_file(monkeypatch, tmp_path):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("CPRICE_FALLBACK_SK", raising=False)
+    from backend import identity
+
+    sk = identity.template_sk()
+    assert sk == identity.GENERIC_FALLBACK_SK
+    assert len(sk) == 92
+
+
+def test_template_sk_can_be_overridden(monkeypatch, tmp_path):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("CPRICE_FALLBACK_SK", "E" * 92)
+    from backend import identity
+
+    assert identity.template_sk() == "E" * 92
+
+
 def test_frozen_mint_timeout_returns_empty(monkeypatch, tmp_path):
     monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("CPRICE_SK_MINT_TIMEOUT", "5")
