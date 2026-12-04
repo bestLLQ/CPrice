@@ -428,6 +428,43 @@ def login_password(phone: str, password: str) -> dict[str, Any]:
     }
 
 
+def prf_status() -> dict[str, Any]:
+    """当前 PRF 加解密后端：unicorn / unicorn-worker / python。
+
+    Windows 上如果显示 ``python``，说明 Unicorn 子进程没起来（会被日志
+    记录原因），此时每个请求的加解密会慢 200-500 倍。
+    """
+    try:
+        from dewu572 import native
+
+        return {
+            "backend": native.PRF_BACKEND,
+            "healthy": bool(getattr(native.prf, "healthy", True)),
+        }
+    except Exception:
+        return {"backend": "unknown", "healthy": False}
+
+
+def _apply_pacing() -> float:
+    """把 UI 的「请求间隔」作为唯一节流来源。
+
+    以前后端在每个请求前 sleep(gap/2)，PACER 又额外等 1.2s；Windows 上
+    每次请求还要再付一次 curl 进程启动 + RTT，体感就是「巨慢」。
+    现在统一由 PACER 控制 start-to-start 间隔：
+        max(1.2s, gap / 2)
+    """
+    from dewu572.client import PACER
+
+    try:
+        from . import db
+
+        gap = float(db.get_settings().get("request_gap_seconds") or 3.0)
+    except Exception:
+        gap = 3.0
+    PACER.set_interval(max(1.2, gap * 0.5))
+    return gap
+
+
 def get_session():
     from dewu572.client import Session
 
@@ -435,6 +472,7 @@ def get_session():
     if not st["logged_in"]:
         raise RuntimeError("请先登录得物账号")
     _ensure_profile()
+    _apply_pacing()
     return Session.from_device(str(session_file()), str(profile_file()))
 
 
@@ -670,7 +708,6 @@ def _extract_channels(sess: Any, spu_id: int, gap_seconds: float) -> dict[str, A
             raise
         except Exception:
             pass
-        time.sleep(max(0.2, gap_seconds * 0.5))
 
     income_skus: dict[int, dict[int, float]] = {}  # bidType -> {skuId: income_yuan}
     try:
@@ -752,12 +789,10 @@ def fetch_product_pricing(spu_id: int, search_item: dict[str, Any], gap_seconds:
     else:
         sale_price_max = sale_price
 
-    time.sleep(max(0.2, gap_seconds * 0.5))
     channels = _extract_channels(sess, spu_id, gap_seconds)
     if sale_price is None:
         sale_price = channels.get("normal_price") or channels.get("lightning_price")
 
-    time.sleep(max(0.2, gap_seconds * 0.5))
     sold_resp = _unwrap(api.last_sold_list(sess, spu_id, limit=50, property_value_id=pvid))
     _raise_if_blocked(sold_resp, "历史成交")
     sold_data = (sold_resp.get("data") or {}) if isinstance(sold_resp, dict) else {}

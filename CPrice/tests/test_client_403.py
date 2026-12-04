@@ -152,3 +152,48 @@ def test_raise_if_blocked_covers_transport_and_5xx():
 
     # 普通业务响应（没有 HTTP 元数据）不能误报。
     dewu_bridge._raise_if_blocked({"code": 200, "data": []}, "测试")
+
+
+def test_post_uses_cached_curl_and_fast_flags(monkeypatch):
+    from dewu572 import client
+
+    seen = {}
+
+    class Result:
+        returncode = 0
+        stdout = b'{"code":200}\n__CPRICE_HTTP_CODE__200'
+        stderr = b""
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        return Result()
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    client.Session(jwt_uuid="a" * 32).post("/api/test", {}, sign=False, encrypt=False)
+    cmd = seen["cmd"]
+    assert cmd[0] == client._CURL_BIN
+    assert "--connect-timeout" in cmd and "--tcp-nodelay" in cmd
+
+
+def test_pacer_interval_override(monkeypatch):
+    from dewu572 import client
+
+    monkeypatch.setenv("CPRICE_MIN_REQUEST_INTERVAL", "1.2")
+    client.PACER.reset()
+    assert client.PACER.interval == 1.2
+    client.PACER.set_interval(2.5)
+    assert client.PACER.interval == 2.5
+    client.PACER.reset()
+
+
+def test_apply_pacing_uses_settings_gap(monkeypatch):
+    from backend import db, dewu_bridge
+    from dewu572 import client
+
+    monkeypatch.setattr(db, "get_settings", lambda: {"request_gap_seconds": 4.0})
+    try:
+        assert dewu_bridge._apply_pacing() == 4.0
+        assert client.PACER.interval == 2.0
+    finally:
+        client.PACER.reset()

@@ -30,6 +30,10 @@ OVERSEAS_REGIONS = [
 
 DOMESTIC_KEYWORDS = ("闪电", "普通", "极速", "现货", "顺丰", "国内", "品牌专供", "95分")
 
+# 近N件成交明细 TTL 缓存：反复点「查看」不必每次都打上游，Windows 上尤其明显。
+_HISTORY_CACHE_TTL = 300.0
+_history_cache: dict[tuple[int, int, int], tuple[float, dict[str, Any]]] = {}
+
 
 def detect_overseas_region(channel_name: str, trade_type: Any = None) -> str:
     """Return overseas region tag if channel is overseas/bonded, else ''."""
@@ -223,6 +227,12 @@ def fetch_sold_history_detail(spu_id: int, limit: int = 100, history_day: int = 
     """Fetch the raw 近N件成交明细 + 价格趋势 for one SPU (for the detail modal)."""
     from dewu572 import api
 
+    key = (int(spu_id), int(limit), int(history_day))
+    now = time.time()
+    cached = _history_cache.get(key)
+    if cached and now - cached[0] < _HISTORY_CACHE_TTL:
+        return dict(cached[1])
+
     sess = dewu_bridge.get_session()
     resp = dewu_bridge._unwrap(api.last_sold_list(sess, spu_id, limit=limit, history_day=history_day))
     dewu_bridge._raise_if_blocked(resp, f"近{limit}件成交明细(SPU {spu_id})")
@@ -263,7 +273,9 @@ def fetch_sold_history_detail(spu_id: int, limit: int = 100, history_day: int = 
             continue
         trend.append({"time": row.get("time"), "full_time": row.get("fullTime"), "price": p})
 
-    return {"spu_id": spu_id, **summary, "records": records, "trend": trend[-180:]}
+    result = {"spu_id": spu_id, **summary, "records": records, "trend": trend[-180:]}
+    _history_cache[key] = (time.time(), result)
+    return dict(result)
 
 
 def apply_bargain_to_row(row: dict[str, Any], info: dict[str, Any]) -> None:
@@ -289,7 +301,6 @@ def refresh_history_for_rows(rows: list[dict[str, Any]], gap_seconds: float = 1.
         if not spu_id:
             continue
         if spu_id not in cache:
-            time.sleep(max(0.2, gap_seconds * 0.5))
             resp = dewu_bridge._unwrap(api.last_sold_list(sess, spu_id, limit=100, history_day=180))
             dewu_bridge._raise_if_blocked(resp, f"近100件成交(SPU {spu_id})")
             cache[spu_id] = summarize_sold_history(resp.get("data") or {})
@@ -304,7 +315,6 @@ def refresh_history_for_rows(rows: list[dict[str, Any]], gap_seconds: float = 1.
             continue
         key = (spu_id, sid)
         if key not in bargain_cache:
-            time.sleep(max(0.2, gap_seconds * 0.5))
             try:
                 q_resp = dewu_bridge._unwrap(api.query_sku_price_list(sess, spu_id, sid))
                 dewu_bridge._raise_if_blocked(q_resp, f"推荐还价(SPU {spu_id})")
@@ -326,7 +336,6 @@ def refresh_history_for_rows(rows: list[dict[str, Any]], gap_seconds: float = 1.
         if not spu_id or "article_numbers" in row:
             continue
         if spu_id not in art_cache:
-            time.sleep(max(0.2, gap_seconds * 0.5))
             try:
                 det = dewu_bridge._unwrap(api.detail_v5(sess, spu_id))
                 dewu_bridge._raise_if_blocked(det, f"商品详情(SPU {spu_id})")
@@ -399,7 +408,6 @@ def analyze_spu_sourcing(
 
     # 1.5) 商品详情：主货号 articleNumber + 辅助货号 articleNumbers
     article_numbers: list[str] = []
-    time.sleep(max(0.2, gap_seconds * 0.5))
     try:
         det = dewu_bridge._unwrap(api.detail_v5(sess, spu_id))
         dewu_bridge._raise_if_blocked(det, "商品详情")
@@ -441,7 +449,6 @@ def analyze_spu_sourcing(
             skus.append({"sku_id": sid, "size": row.get("size") or str(sid)})
 
     # 3) Sales velocity (last 100 sold records) & historical high / low / avg / 30d / 180d low
-    time.sleep(max(0.2, gap_seconds * 0.5))
     sold_resp = dewu_bridge._unwrap(api.last_sold_list(sess, spu_id, limit=100, history_day=180))
     dewu_bridge._raise_if_blocked(sold_resp, "近100件成交")
     hist = summarize_sold_history((sold_resp.get("data") or {}) if isinstance(sold_resp, dict) else {})
@@ -470,7 +477,6 @@ def analyze_spu_sourcing(
         dom_instant_income = srow.get("instant_income")
 
         # 4) buy_layer_multi(num=5) for overseas & domestic buyer prices, stock, and 1st/2nd/3rd ranks
-        time.sleep(max(0.2, gap_seconds * 0.5))
         requested_qty = 5
         multi_resp = dewu_bridge._unwrap(api.buy_layer_multi(sess, sid, spu_id, num=requested_qty))
         dewu_bridge._raise_if_blocked(multi_resp, "购买渠道")
@@ -530,7 +536,6 @@ def analyze_spu_sourcing(
         # 5) Bargain querySkuPriceList — 推荐还价 + 预计匹配耗时（所有模式都获取）
         bargain_info = {"suggest_price": None, "max_buyer_price": None, "min_bid_price": None,
                         "estimate_text": "", "is_24h_match": False, "match_hours": None}
-        time.sleep(max(0.2, gap_seconds * 0.5))
         try:
             q_resp = dewu_bridge._unwrap(api.query_sku_price_list(sess, spu_id, sid))
             q_list = ((q_resp.get("data") or {}).get("skuPriceList") or [])

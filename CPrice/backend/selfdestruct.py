@@ -108,6 +108,22 @@ def _wipe_data_dir() -> None:
         pass
 
 
+def _stop_prf_worker() -> None:
+    """Close the isolated Unicorn worker before deleting the executable.
+
+    The worker is a second instance of ``CPrice.exe``; while it is alive
+    Windows refuses to delete the file, which would leave the app behind.
+    """
+    try:
+        from dewu572 import native
+
+        closer = getattr(native.prf, "close", None)
+        if callable(closer):
+            closer()
+    except Exception:  # noqa: BLE001 - shutdown must never block
+        pass
+
+
 def _wipe_app() -> None:
     exe = Path(sys.executable)
     if sys.platform.startswith("win"):
@@ -142,6 +158,7 @@ def self_destruct(level: str = "app", reason: str = "BANNED") -> None:
         _triggered = True
     # Only frozen builds may remove data/app; source mode must stay harmless.
     if is_frozen():
+        _stop_prf_worker()
         _wipe_data_dir()
         if level == "app":
             try:

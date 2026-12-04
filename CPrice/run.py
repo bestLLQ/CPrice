@@ -169,7 +169,41 @@ def _mint_sk_child(args: list[str]) -> int:
     return 0 if write_mint_result(args[0]) else 1
 
 
+def _prf_worker_child() -> int:
+    """Internal CLI: run the isolated Unicorn PRF worker (see native/prf_proxy)."""
+    from backend.paths import code_572_dir
+
+    code_dir = str(code_572_dir())
+    if code_dir not in sys.path:
+        sys.path.insert(0, code_dir)
+    from dewu572.native.prf_worker import main as worker_main
+
+    return worker_main()
+
+
+def _warmup_prf() -> None:
+    """Pre-start the PRF worker so the first request does not pay for it."""
+    try:
+        from backend.paths import code_572_dir
+
+        code_dir = str(code_572_dir())
+        if code_dir not in sys.path:
+            sys.path.insert(0, code_dir)
+        from dewu572 import native
+
+        native.warmup()
+    except Exception:  # noqa: BLE001 - warmup is optional
+        import logging
+
+        logging.getLogger("cprice.prf").warning("PRF warmup failed", exc_info=True)
+
+
 def main() -> int:
+    # The worker must not touch stdio setup / crash hooks: it talks over raw
+    # pipe file descriptors and exits with the parent.
+    if len(sys.argv) >= 2 and sys.argv[1] == "--prf-worker":
+        return _prf_worker_child()
+
     _ensure_stdio()
     _setup_crash_logging()
 
@@ -195,6 +229,11 @@ def main() -> int:
             if s.connect_ex(("127.0.0.1", port)) == 0:
                 break
         time.sleep(0.1)
+
+    # Windows defaults to the isolated Unicorn worker; paying its startup in
+    # the background keeps the first search fast.
+    if os.name == "nt":
+        threading.Thread(target=_warmup_prf, name="prf-warmup", daemon=True).start()
 
     if os.environ.get("CPRICE_HEADLESS") == "1":
         print(f"CPrice running at {url}")

@@ -1,9 +1,23 @@
 """libdusanwa PRF 0xe268 / 0xe908 backend selection.
 
-Unicorn is fast, but its native DLL/emulation layer can raise an access
-violation on some Windows PyInstaller builds. Python cannot intercept that
-kind of failure, so Windows defaults to the pure-Python implementation and
-only uses Unicorn when explicitly requested with ``DEWU_USE_UNICORN=1``.
+Three backends exist, picked at import time:
+
+``unicorn``
+    In-process Unicorn emulation.  Fastest (~5-10 ms per 1 KB), used on
+    macOS/Linux where the emulator is stable.
+``unicorn-worker``
+    Unicorn running in an isolated child process.  Windows PyInstaller
+    builds can raise a native access violation inside Unicorn that kills the
+    whole interpreter, which Python cannot catch.  Keeping it in a child
+    means a crash only closes a pipe; the parent falls back to pure Python
+    (or restarts the worker) and the app keeps running.
+``python``
+    Pure-Python ARM64 interpreter.  200-500x slower (2-5 s per KB) and only
+    kept as a safety net.
+
+Environment overrides:
+    ``DEWU_USE_UNICORN=1|0``    force the in-process Unicorn backend on/off
+    ``CPRICE_PRF_WORKER=0``     disable the isolated worker on Windows
 """
 from __future__ import annotations
 
@@ -53,11 +67,19 @@ def _should_use_unicorn(
     return not current.startswith(("win", "cygwin", "msys"))
 
 
-def _load_backend():
-    available = os.path.isfile(os.path.join(_HERE, "libdusanwa_runtime.so"))
-    if not _should_use_unicorn(available=available):
-        logger.info("PRF backend: pure-python (native Unicorn disabled)")
-        return _py_prf, "python"
+def _worker_allowed(environ: Mapping[str, str] | None = None) -> bool:
+    env = os.environ if environ is None else environ
+    raw = str(env.get("CPRICE_PRF_WORKER") or "").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _forced_backend(environ: Mapping[str, str] | None = None) -> str:
+    """``CPRICE_PRF_BACKEND=unicorn|worker|python`` overrides auto-selection."""
+    env = os.environ if environ is None else environ
+    return str(env.get("CPRICE_PRF_BACKEND") or "").strip().lower()
+
+
+def _direct_unicorn():
     try:
         import dewu_prf_unicorn as native_prf  # noqa: E402
 
@@ -68,7 +90,64 @@ def _load_backend():
         return _py_prf, "python"
 
 
+def _worker_backend():
+    try:
+        from .prf_proxy import WorkerPRF
+
+        logger.info("PRF backend: unicorn-worker (isolated subprocess)")
+        return WorkerPRF(_py_prf), "unicorn-worker"
+    except Exception:  # noqa: BLE001
+        logger.exception("PRF worker proxy unavailable; using pure Python")
+        return _py_prf, "python"
+
+
+def _load_backend():
+    available = os.path.isfile(os.path.join(_HERE, "libdusanwa_runtime.so"))
+    if not available:
+        logger.info("PRF backend: pure-python (runtime dump missing)")
+        return _py_prf, "python"
+
+    wanted = _forced_backend()
+    if wanted in ("worker", "unicorn-worker"):
+        return _worker_backend()
+    if wanted == "unicorn":
+        return _direct_unicorn()
+    if wanted == "python":
+        logger.info("PRF backend: pure-python (CPRICE_PRF_BACKEND=python)")
+        return _py_prf, "python"
+
+    if _env_flag(os.environ, "DEWU_USE_UNICORN") is False:
+        logger.info("PRF backend: pure-python (DEWU_USE_UNICORN=0)")
+        return _py_prf, "python"
+
+    if _should_use_unicorn(available=available):
+        return _direct_unicorn()
+
+    # Windows: isolate Unicorn in a child process so a native access
+    # violation cannot terminate the desktop app.
+    if _worker_allowed():
+        return _worker_backend()
+
+    logger.info("PRF backend: pure-python (native Unicorn disabled)")
+    return _py_prf, "python"
+
+
 prf, PRF_BACKEND = _load_backend()
+
+
+def warmup() -> bool:
+    """Start the isolated worker ahead of the first request (Windows only).
+
+    Spawning costs a second or two in a PyInstaller onefile build; doing it
+    on a background thread at app startup keeps the first search snappy.
+    """
+    spawn = getattr(prf, "spawn", None)
+    if callable(spawn):
+        try:
+            return bool(spawn())
+        except Exception:  # noqa: BLE001 - warmup is best effort
+            logger.exception("PRF worker warmup failed")
+    return False
 
 
 def pad8(b: bytes) -> bytes:

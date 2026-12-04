@@ -39,6 +39,10 @@ hidden += [
     # top-level modules inside backend/sk_mint (added to sys.path at runtime)
     "mint", "lfgen", "harness", "libargs",
     "dewu572.banned",
+    # PRF backends are imported lazily by dewu572.native.__init__.
+    "dewu572.native.dewu_prf_unicorn",
+    "dewu572.native.prf_worker",
+    "dewu572.native.prf_proxy",
 ]
 
 # pywebview only needs Cocoa (macOS) / EdgeChromium (Windows).  Silencing

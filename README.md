@@ -80,7 +80,27 @@ python run.py
 - `cprice.log`：启动信息、接口异常与常规错误
 - `crash.log`：未捕获异常和原生崩溃的堆栈信息（Windows 闪退时优先查看）
 
-Windows 默认使用纯 Python PRF，避免 Unicorn 原生仿真导致闪退。仅在确认环境稳定时可用环境变量 `DEWU_USE_UNICORN=1` 重新启用。
+## PRF 加解密后端（Windows 请求慢的根因）
+
+请求体加密（`0xe268`）+ 响应解密的 PRF 有两套实现：
+
+| 后端 | 1 KB 加解密 | 说明 |
+|---|---:|---|
+| `unicorn` | ~6 ms | macOS/Linux 默认，进程内 Unicorn 仿真 |
+| `unicorn-worker` | ~7 ms | **Windows 默认**，Unicorn 跑在隔离子进程 |
+| `python` | ~2.3 s | 纯 Python 通用解释器，仅作兜底 |
+
+Windows 的 PyInstaller 构建里 Unicorn 可能触发原生访问冲突（access violation），Python 捕获不到会直接闪退，所以旧版本强制退回纯 Python —— 而纯 Python 比 Unicorn 慢 **200~500 倍**，一个 1 KB 请求光加解密就要 4~5 秒，100 条商品补全自然是「巨慢」。
+
+现在的做法：Windows 默认把 Unicorn 放进**独立子进程**（`CPrice.exe --prf-worker`），通过管道加解密。子进程崩了只会关闭管道，主程序自动重启它或退回纯 Python，**不会再闪退**。
+
+- 启动时后台预热 worker，首次搜索不用等它启动
+- 查看当前后端：`curl http://127.0.0.1:8788/api/health` → `"prf": {"backend": "unicorn-worker", "healthy": true}`
+- 一键自检：浏览器打开 `http://127.0.0.1:8788/api/diagnostics/prf`，返回后端、1 KB 加解密往返毫秒数与错误原因
+- 分阶段耗时日志：设置 `CPRICE_DEBUG_TIMING=1` 后，`cprice.log` 会输出 `encrypt= / curl= / decrypt= / total=`
+- 手动指定后端：`CPRICE_PRF_BACKEND=worker|unicorn|python`；关闭隔离 worker：`CPRICE_PRF_WORKER=0`；进程内直连 Unicorn：`DEWU_USE_UNICORN=1`（不稳定，仅调试用）
+
+请求节流也统一到一处：UI 的「请求间隔」直接设置 PACER 间隔 `max(1.2s, gap/2)`，不再出现「后端 sleep + PACER 等待」双重叠加。近 100 件成交明细有 5 分钟缓存，反复点「查看」不会重复请求上游。
 
 ## 打包
 

@@ -1,7 +1,9 @@
 """5.72 HTTP 客户端：会话头 + newSign + 信封 + 响应解密。"""
 import gzip
 import json
+import logging
 import os
+import shutil
 import threading
 import time
 from dataclasses import dataclass, field
@@ -17,6 +19,22 @@ SKIP = {"host", "content-length", "accept-encoding", "connection", "content-type
 # curl 的 -w 输出必须能和响应体区分开。放在最后并用 rfind 解析，
 # 这样即使响应体里出现同名文本也不会误判。
 _HTTP_CODE_MARK = "\n__CPRICE_HTTP_CODE__"
+
+# Windows 上每次 subprocess 都会做一次 PATH 搜索；缓存 curl 绝对路径可省掉
+# 每个请求的查找开销（100 个商品就是几百次）。
+_CURL_BIN = shutil.which("curl") or "curl"
+
+logger = logging.getLogger(__name__)
+
+
+def _timing_enabled() -> bool:
+    """分阶段耗时日志开关（CPRICE_DEBUG_TIMING=1）。
+
+    Windows 上「请求巨慢」主要来自 PRF 加解密：Unicorn 被禁用时会退回
+    纯 Python（1 KB 约 5 秒）。打开后 cprice.log 会直接给出
+    encrypt / curl / decrypt 各段耗时，便于一眼定位瓶颈。
+    """
+    return os.environ.get("CPRICE_DEBUG_TIMING") == "1"
 
 
 def load_headers(path: str) -> dict:
@@ -116,6 +134,7 @@ class RequestPacer:
         self._lock = threading.Lock()
         self._next_at = 0.0
         self._cooldown_until = 0.0
+        self._interval_override: float | None = None
 
     @staticmethod
     def _env_float(name: str, default: float) -> float:
@@ -126,7 +145,18 @@ class RequestPacer:
 
     @property
     def interval(self) -> float:
+        if self._interval_override is not None:
+            return self._interval_override
         return self._env_float("CPRICE_MIN_REQUEST_INTERVAL", 1.2)
+
+    def set_interval(self, seconds: float) -> None:
+        """由后端按「请求间隔」设置统一节流，避免 sleep + PACER 双重等待。"""
+        try:
+            value = max(0.0, float(seconds))
+        except (TypeError, ValueError):
+            return
+        with self._lock:
+            self._interval_override = value
 
     def wait(self) -> None:
         with self._lock:
@@ -147,6 +177,7 @@ class RequestPacer:
         with self._lock:
             self._next_at = 0.0
             self._cooldown_until = 0.0
+            self._interval_override = None
 
 
 PACER = RequestPacer()
@@ -242,6 +273,8 @@ class Session:
 
     def post(self, path: str, body: dict, sign: bool = True, encrypt: bool = True):
         import subprocess
+        timing = _timing_enabled()
+        t_start = time.perf_counter()
         body = dict(body)
         ts = str(int(time.time() * 1000))
         body["timestamp"] = ts
@@ -250,7 +283,9 @@ class Session:
         payload = json.dumps(
             build_envelope(body) if encrypt else body,
             separators=(",", ":")).encode()
-        cmd = ["curl", "-sS", "-m", "30", "--compressed",
+        t_build = time.perf_counter() - t_start
+        cmd = [_CURL_BIN, "-sS", "-m", "30", "--connect-timeout", "10",
+               "--tcp-nodelay", "--compressed",
                "-w", _HTTP_CODE_MARK + "%{http_code}"]
         if self.proxy:
             cmd += ["-x", self.proxy]
@@ -258,7 +293,17 @@ class Session:
         for k, v in self._headers(len(payload), ts).items():
             if v != "":
                 cmd += ["-H", "%s: %s" % (k, v)]
-        r = subprocess.run(cmd, input=payload, capture_output=True)
+        run_kwargs = {}
+        if os.name == "nt":
+            # 不弹控制台窗口；PyInstaller windowed 构建下尤其明显。
+            run_kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        r = subprocess.run(cmd, input=payload, capture_output=True, **run_kwargs)
+        if timing:
+            logger.info(
+                "dewu timing %s encrypt=%.2fs curl=%.2fs payload=%dB",
+                path, t_build, time.perf_counter() - t_start - t_build, len(payload),
+            )
         raw = r.stdout or b""
         status = 0
         mark = _HTTP_CODE_MARK.encode()
@@ -287,6 +332,9 @@ class Session:
         return status, raw
 
     def call(self, path: str, body: dict, encrypt: bool = True):
+        timing = _timing_enabled()
+        t_call = time.perf_counter()
+        decrypt_seconds = 0.0
         status = 0
         raw = b""
         obj: dict = {}
@@ -300,6 +348,7 @@ class Session:
             if status == 0:
                 obj, kind = _coerce_body(raw), "transport-error"
             else:
+                t_decrypt = time.perf_counter()
                 try:
                     obj, kind = decrypt_response(raw)
                 except Exception as exc:  # noqa: BLE001
@@ -311,6 +360,7 @@ class Session:
                         parsed = {"code": status, "msg": f"响应解密失败: {exc}",
                                   "error": True}
                     obj, kind = parsed, "decode-error"
+                decrypt_seconds += time.perf_counter() - t_decrypt
                 obj = _coerce_body(obj)
 
             from .banned import check_banned
@@ -325,6 +375,11 @@ class Session:
                 continue
             break
 
+        if timing:
+            logger.info(
+                "dewu timing %s http=%s decrypt=%.2fs total=%.2fs",
+                path, status, decrypt_seconds, time.perf_counter() - t_call,
+            )
         if isinstance(obj, dict):
             if status not in (0, 200):
                 obj.setdefault("_http_status", status)

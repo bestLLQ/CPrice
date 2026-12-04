@@ -91,7 +91,49 @@ def _startup() -> None:
 
 @app.get("/api/health")
 def api_health():
-    return {"ok": True, "service": "CPrice", "auth": dewu_bridge.auth_status()}
+    return {
+        "ok": True,
+        "service": "CPrice",
+        "auth": dewu_bridge.auth_status(),
+        "prf": dewu_bridge.prf_status(),
+    }
+
+
+@app.get("/api/diagnostics/prf")
+def api_diagnostics_prf():
+    """跑一遍真实加解密，返回后端与往返耗时（Windows 排障用）。
+
+    浏览器打开 ``http://127.0.0.1:8788/api/diagnostics/prf`` 即可：
+    - ``backend=unicorn-worker`` 且 ``roundtrip_ms`` 是个位数/几十毫秒 → 正常
+    - ``backend=python`` → Unicorn 子进程没起来，请求会慢 200-500 倍
+    - ``ok=false`` → 加解密本身失败，``error`` 里有原因
+    """
+    import os
+    import time
+
+    from dewu572 import native
+
+    payload = b"CPrice PRF self-test " + b"x" * 1000
+    iv = os.urandom(16)
+    error = ""
+    ok = False
+    started = time.perf_counter()
+    try:
+        cipher = native.prf.encrypt(payload, iv)
+        plain = native.prf.compute_plaintext(cipher[:-16], cipher[-16:], len(cipher) - 16)
+        ok = native.unpad(plain) == payload
+        if not ok:
+            error = "roundtrip mismatch"
+    except Exception as exc:  # noqa: BLE001 - diagnostics must not 500
+        error = f"{type(exc).__name__}: {exc}"
+    return {
+        "ok": ok,
+        "backend": native.PRF_BACKEND,
+        "healthy": bool(getattr(native.prf, "healthy", True)),
+        "payload_bytes": len(payload),
+        "roundtrip_ms": round((time.perf_counter() - started) * 1000, 1),
+        "error": error,
+    }
 
 
 @app.get("/api/auth/status")
