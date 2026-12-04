@@ -88,6 +88,75 @@ def test_sms_send_api_returns_json_and_logs_when_backend_raises(tmp_path, monkey
     assert "SMS verification-code request failed" in caplog.text
 
 
+def test_auth_bridge_accepts_login572_http_tuple(monkeypatch, tmp_path):
+    """login572 returns (status, body, headers); auth bridge must unwrap it."""
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import dewu_bridge
+
+    class FakeLogin:
+        @staticmethod
+        def send_captcha(_state, _phone):
+            return 200, {"code": "200", "msg": "发送成功"}, {"x-test": "1"}
+
+        @staticmethod
+        def union_login(_state, _phone, _code):
+            return 200, {
+                "code": "200",
+                "data": {"loginToken": "lt", "token": "xt"},
+            }, {}
+
+        @staticmethod
+        def union_login_pwd(_state, _phone, _password):
+            return 200, {
+                "code": "200",
+                "data": {"loginToken": "lt", "token": "xt"},
+            }, {}
+
+        @staticmethod
+        def extract_sid(_obj):
+            return ""
+
+    monkeypatch.setitem(sys.modules, "login572", FakeLogin)
+    monkeypatch.setattr(dewu_bridge, "_load_or_init_identity", lambda: ({}, {}))
+    monkeypatch.setattr(dewu_bridge, "_save_login_result", lambda state, _resp, _phone: state)
+    monkeypatch.setattr(dewu_bridge, "auth_status", lambda: {"logged_in": True})
+
+    sent = dewu_bridge.send_sms_code("13800138000")
+    assert sent["ok"] is True
+    assert sent["raw"]["code"] == "200"
+
+    sms = dewu_bridge.login_sms("13800138000", "1234")
+    assert sms["ok"] is True
+    assert sms["status"]["logged_in"] is True
+
+    pwd = dewu_bridge.login_password("13800138000", "secret")
+    assert pwd["ok"] is True
+    assert pwd["status"]["logged_in"] is True
+
+
+def test_485_retry_unwraps_http_tuple(monkeypatch):
+    from backend import dewu_bridge
+
+    class FakeLogin:
+        @staticmethod
+        def extract_sid(_obj):
+            return "sid-1"
+
+        @staticmethod
+        def solve_485(_sid, _state, _prof):
+            return {"ok": True}
+
+    monkeypatch.setitem(sys.modules, "login572", FakeLogin)
+    result = dewu_bridge._handle_485_and_retry(
+        (200, {"code": "485", "data": {"sessionId": "sid-1"}}, {}),
+        {},
+        {},
+        lambda: (200, {"code": "200", "msg": "重发成功"}, {}),
+    )
+    assert result["code"] == "200"
+    assert result["msg"] == "重发成功"
+
+
 def test_sourcing_parsers():
     from backend.sourcing import (
         detect_overseas_region,

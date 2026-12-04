@@ -172,9 +172,33 @@ def logout() -> None:
     sf.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _handle_485_and_retry(resp: dict[str, Any], state: dict[str, Any], prof: dict[str, Any], retry_fn):
+def _response_body(result: Any) -> dict[str, Any]:
+    """Normalize ``login572.http_post`` output to its response dictionary.
+
+    ``login572`` returns ``(http_status, body, headers)`` while older bridge
+    call sites assumed a plain dictionary. Keeping the conversion at this
+    boundary makes all auth paths tolerant of both forms.
+    """
+    if isinstance(result, dict):
+        return result
+    if isinstance(result, tuple):
+        status = result[0] if len(result) >= 1 else None
+        body = result[1] if len(result) >= 2 else {}
+        if isinstance(body, dict):
+            if status not in (None, 200):
+                body = {**body, "_http_status": status}
+            return body
+        return {
+            "_http_status": status,
+            "raw": body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else repr(body),
+        }
+    return {"raw": repr(result)}
+
+
+def _handle_485_and_retry(result: Any, state: dict[str, Any], prof: dict[str, Any], retry_fn):
     import login572
 
+    resp = _response_body(result)
     code = resp.get("code")
     if str(code) != "485":
         return resp
@@ -192,7 +216,7 @@ def _handle_485_and_retry(resp: dict[str, Any], state: dict[str, Any], prof: dic
         }
     if not solved.get("ok"):
         return {"code": 485, "msg": "485 验证码自动识别未通过，请重试", "captcha": solved}
-    return retry_fn()
+    return _response_body(retry_fn())
 
 
 def send_sms_code(phone: str) -> dict[str, Any]:
