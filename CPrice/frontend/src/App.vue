@@ -53,8 +53,8 @@
               <label>短信验证码</label>
               <div class="row">
                 <input v-model="smsCode" type="text" placeholder="输入验证码" />
-                <button class="btn" :disabled="smsCooldown > 0 || !phone" @click="sendSms">
-                  {{ smsCooldown > 0 ? `${smsCooldown}s` : '发送验证码' }}
+                <button class="btn" :disabled="smsBusy || smsCooldown > 0 || !phone" @click="sendSms">
+                  {{ smsBusy ? '发送中...' : (smsCooldown > 0 ? `${smsCooldown}s` : '发送验证码') }}
                 </button>
               </div>
             </div>
@@ -293,6 +293,7 @@ const phone = ref('')
 const smsCode = ref('')
 const password = ref('')
 const smsCooldown = ref(0)
+const smsBusy = ref(false)
 const authBusy = ref(false)
 const authMsg = ref('')
 const authOk = ref(true)
@@ -355,7 +356,11 @@ function sparkPoints(p) {
 
 async function api(url, opts = {}) {
   const res = await fetch(url, opts)
-  return res.json()
+  try {
+    return await res.json()
+  } catch {
+    throw new Error(`服务无响应（HTTP ${res.status}），请查看日志`)
+  }
 }
 
 async function refreshAuth() {
@@ -364,20 +369,28 @@ async function refreshAuth() {
 
 async function sendSms() {
   authMsg.value = ''
-  const data = await api('/api/auth/sms/send', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ phone: phone.value }),
-  })
-  authOk.value = !!data.ok
-  authMsg.value = data.msg || ''
-  if (data.ok) {
-    smsCooldown.value = 60
-    clearInterval(smsTimer)
-    smsTimer = setInterval(() => {
-      smsCooldown.value -= 1
-      if (smsCooldown.value <= 0) clearInterval(smsTimer)
-    }, 1000)
+  smsBusy.value = true
+  try {
+    const data = await api('/api/auth/sms/send', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: phone.value }),
+    })
+    authOk.value = !!data.ok
+    authMsg.value = data.msg || (data.ok ? '验证码已发送' : '发送失败')
+    if (data.ok) {
+      smsCooldown.value = 60
+      clearInterval(smsTimer)
+      smsTimer = setInterval(() => {
+        smsCooldown.value -= 1
+        if (smsCooldown.value <= 0) clearInterval(smsTimer)
+      }, 1000)
+    }
+  } catch (e) {
+    authOk.value = false
+    authMsg.value = `发送验证码失败：${e?.message || e}`
+  } finally {
+    smsBusy.value = false
   }
 }
 
@@ -393,6 +406,9 @@ async function doSmsLogin() {
     authOk.value = !!data.ok
     authMsg.value = data.msg || ''
     if (data.status) auth.value = data.status
+  } catch (e) {
+    authOk.value = false
+    authMsg.value = `登录请求失败：${e?.message || e}`
   } finally {
     authBusy.value = false
   }
@@ -410,6 +426,9 @@ async function doPwdLogin() {
     authOk.value = !!data.ok
     authMsg.value = data.msg || ''
     if (data.status) auth.value = data.status
+  } catch (e) {
+    authOk.value = false
+    authMsg.value = `登录请求失败：${e?.message || e}`
   } finally {
     authBusy.value = false
   }

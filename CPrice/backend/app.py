@@ -105,6 +105,7 @@ def api_login_pwd(req: PwdLoginReq):
         res = dewu_bridge.login_password(req.phone.strip(), req.password)
         return JSONResponse(res, status_code=200 if res.get("ok") else 400)
     except Exception as exc:
+        logger.exception("password login failed")
         return JSONResponse({"ok": False, "msg": str(exc)}, status_code=500)
 
 
@@ -114,6 +115,7 @@ def api_sms_send(req: SmsSendReq):
         res = dewu_bridge.send_sms_code(req.phone.strip())
         return JSONResponse(res, status_code=200 if res.get("ok") else 400)
     except Exception as exc:
+        logger.exception("SMS verification-code request failed")
         return JSONResponse({"ok": False, "msg": str(exc)}, status_code=500)
 
 
@@ -123,6 +125,7 @@ def api_login_sms(req: SmsLoginReq):
         res = dewu_bridge.login_sms(req.phone.strip(), req.code.strip())
         return JSONResponse(res, status_code=200 if res.get("ok") else 400)
     except Exception as exc:
+        logger.exception("SMS login failed")
         return JSONResponse({"ok": False, "msg": str(exc)}, status_code=500)
 
 

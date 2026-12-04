@@ -69,6 +69,25 @@ def test_api_brands_parse_and_settings(tmp_path, monkeypatch):
     assert r3.json()["settings"]["request_gap_seconds"] == 4.5
 
 
+def test_sms_send_api_returns_json_and_logs_when_backend_raises(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from fastapi.testclient import TestClient
+    from backend import dewu_bridge
+    from backend.app import app
+
+    def fail(_phone):
+        raise RuntimeError("native backend failed")
+
+    monkeypatch.setattr(dewu_bridge, "send_sms_code", fail)
+    client = TestClient(app)
+    with caplog.at_level("ERROR", logger="backend.app"):
+        response = client.post("/api/auth/sms/send", json={"phone": "13800138000"})
+
+    assert response.status_code == 500
+    assert response.json() == {"ok": False, "msg": "native backend failed"}
+    assert "SMS verification-code request failed" in caplog.text
+
+
 def test_sourcing_parsers():
     from backend.sourcing import (
         detect_overseas_region,

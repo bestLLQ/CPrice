@@ -75,6 +75,13 @@ python run.py
 - Windows：`%LOCALAPPDATA%\CPrice`
 - 可用环境变量 `CPRICE_DATA_DIR` 指定（测试/多开时建议使用）
 
+运行日志位于数据目录下的 `logs/`：
+
+- `cprice.log`：启动信息、接口异常与常规错误
+- `crash.log`：未捕获异常和原生崩溃的堆栈信息（Windows 闪退时优先查看）
+
+Windows 默认使用纯 Python PRF，避免 Unicorn 原生仿真导致闪退。仅在确认环境稳定时可用环境变量 `DEWU_USE_UNICORN=1` 重新启用。
+
 ## 打包
 
 ```bash

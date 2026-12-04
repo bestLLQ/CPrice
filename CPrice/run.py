@@ -1,6 +1,7 @@
 """CPrice desktop & local server launcher (Windows .exe / macOS .app / CLI)."""
 from __future__ import annotations
 
+import faulthandler
 import os
 import socket
 import sys
@@ -15,6 +16,9 @@ if str(ROOT) not in sys.path:
 
 # Keep the redirected stream alive for the whole process lifetime.
 _STDIO_STREAM = None
+_CRASH_LOG_STREAM = None
+_CRASH_LOG_PATH: Path | None = None
+_HOOKS_INSTALLED = False
 
 
 def _ensure_stdio() -> None:
@@ -51,6 +55,59 @@ def _ensure_stdio() -> None:
             pass
 
 
+def _setup_crash_logging() -> Path | None:
+    """Enable fatal-signal and uncaught-exception diagnostics.
+
+    ``cprice.log`` contains normal application/API errors. ``crash.log`` is a
+    separate, line-buffered stream passed to ``faulthandler`` so a native
+    access violation can still leave a stack dump on Windows. The stream must
+    stay open for the process lifetime.
+    """
+    global _CRASH_LOG_STREAM, _CRASH_LOG_PATH, _HOOKS_INSTALLED
+    if _CRASH_LOG_PATH is not None:
+        return _CRASH_LOG_PATH
+    try:
+        from backend.paths import data_dir
+
+        log_dir = data_dir() / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        path = log_dir / "crash.log"
+        stream = open(path, "a", encoding="utf-8", buffering=1)
+        stream.write(
+            f"\n--- CPrice crash log opened {time.strftime('%Y-%m-%d %H:%M:%S')} "
+            f"pid={os.getpid()} platform={sys.platform} ---\n"
+        )
+        stream.flush()
+        faulthandler.enable(file=stream, all_threads=True)
+        _CRASH_LOG_STREAM = stream
+        _CRASH_LOG_PATH = path
+    except Exception:  # noqa: BLE001 - diagnostics must never block startup
+        return None
+
+    if not _HOOKS_INSTALLED:
+        import logging
+
+        crash_logger = logging.getLogger("cprice.crash")
+
+        def _log_uncaught(exc_type, exc_value, exc_tb) -> None:
+            crash_logger.critical(
+                "Unhandled main-thread exception",
+                exc_info=(exc_type, exc_value, exc_tb),
+            )
+
+        def _log_thread_uncaught(args) -> None:
+            crash_logger.critical(
+                "Unhandled exception in thread %s",
+                getattr(args.thread, "name", "?"),
+                exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+            )
+
+        sys.excepthook = _log_uncaught
+        threading.excepthook = _log_thread_uncaught
+        _HOOKS_INSTALLED = True
+    return _CRASH_LOG_PATH
+
+
 def _uvicorn_config(app, port: int):
     import uvicorn
 
@@ -59,6 +116,36 @@ def _uvicorn_config(app, port: int):
         app, host="127.0.0.1", port=port,
         log_level="warning", log_config=None, access_log=False,
     )
+
+
+def _configure_logging() -> Path | None:
+    """Configure console logging plus an always-on ``cprice.log`` file."""
+    import logging
+
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    handlers: list[logging.Handler] = []
+    log_path = None
+    try:
+        from backend.paths import data_dir
+
+        log_dir = data_dir() / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "cprice.log"
+        file_handler = logging.FileHandler(log_path, encoding="utf-8")
+        file_handler.setFormatter(formatter)
+        handlers.append(file_handler)
+    except Exception:  # noqa: BLE001 - fall back to console-only logging
+        log_path = None
+
+    # In windowed builds stderr is already redirected to cprice.log. Avoid a
+    # duplicate StreamHandler in that case; the FileHandler above is canonical.
+    if _STDIO_STREAM is None and sys.stderr is not None:
+        stream_handler = logging.StreamHandler(sys.stderr)
+        stream_handler.setFormatter(formatter)
+        handlers.append(stream_handler)
+
+    logging.basicConfig(level=logging.INFO, handlers=handlers, force=True)
+    return log_path
 
 
 def _pick_port(preferred: int = 8788) -> int:
@@ -84,21 +171,16 @@ def _mint_sk_child(args: list[str]) -> int:
 
 def main() -> int:
     _ensure_stdio()
+    _setup_crash_logging()
 
     if len(sys.argv) >= 2 and sys.argv[1] == "--mint-sk-json":
         return _mint_sk_child(sys.argv[2:])
 
-    import logging
+    _configure_logging()
 
     import uvicorn
 
     from backend.app import app
-
-    logging.basicConfig(
-        level=logging.WARNING,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        force=True,
-    )
 
     port = int(os.environ.get("CPRICE_PORT") or _pick_port(8788))
     url = f"http://127.0.0.1:{port}"
