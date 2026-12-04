@@ -514,6 +514,37 @@ def extract_categories(search_resp: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"id": "all", "name": "全部分类", "count": None, "param_key": ""}] + found
 
 
+
+def _blocked_message(resp: dict[str, Any], action: str) -> str:
+    """Return a clear message when an upstream response is 403/429."""
+    from dewu572.client import failure_message
+    status = _response_status(resp)
+    if status is None:
+        try:
+            status = int(resp.get("code") or 0)
+        except (TypeError, ValueError):
+            status = 0
+    return f"{action}失败: {failure_message(status, resp)}"
+
+
+def _raise_if_blocked(resp: Any, action: str) -> None:
+    """Raise on 403/429 so callers cannot silently show an empty table."""
+    if not isinstance(resp, dict):
+        return
+    status = _response_status(resp)
+    code = resp.get("code")
+    try:
+        code_int = int(code) if code not in (None, "") else 0
+    except (TypeError, ValueError):
+        code_int = 0
+    # 0=网络失败，3xx=异常跳转，401=登录失效，403/429=风控，
+    # 5xx=上游故障；这些都不能当成“没有数据”静默吞掉。
+    blocked_status = status is not None and (
+        status == 0 or 300 <= status < 400 or status >= 500
+    )
+    if blocked_status or status in (401, 403, 429) or code_int in (401, 403, 429):
+        raise RuntimeError(_blocked_message(resp, action))
+
 def _unwrap(resp: Any) -> dict[str, Any]:
     """Unwrap dewu572 Session.call() envelope {'status'/'headers'/'body': ...}."""
     from . import selfdestruct
@@ -534,9 +565,10 @@ def search_brand_categories(brand: str) -> dict[str, Any]:
     sess = get_session()
     raw = api.search_screen(sess, brand, page=0, limit=20)
     resp = _unwrap(raw)
+    _raise_if_blocked(resp, "搜索分类")
     code = resp.get("code")
     if code is not None and str(code) != "200":
-        raise RuntimeError(f"搜索分类失败: code={code} msg={resp.get('msg')}")
+        raise RuntimeError(f"搜索分类失败: {_blocked_message(resp, '搜索分类')}")
     cats = extract_categories(resp)
     return {"brand": brand, "categories": cats, "code": code, "msg": resp.get("msg")}
 
@@ -551,9 +583,10 @@ def search_brand_page(brand: str, category: dict[str, Any] | None, page: int = 0
         if cname and cname != "全部分类":
             keyword = f"{brand} {cname}"
     resp = _unwrap(api.search(sess, keyword, page=page, limit=limit))
+    _raise_if_blocked(resp, f"搜索商品({keyword})")
     code = resp.get("code")
     if code is not None and str(code) != "200":
-        raise RuntimeError(f"搜索商品失败({keyword}): code={code} msg={resp.get('msg')}")
+        raise RuntimeError(f"搜索商品失败({keyword}): {_blocked_message(resp, '搜索商品')}")
     data = resp.get("data") if isinstance(resp, dict) else {}
     if not isinstance(data, dict):
         return []
@@ -612,6 +645,7 @@ def _extract_channels(sess: Any, spu_id: int, gap_seconds: float) -> dict[str, A
     for bt in (0, 2):
         try:
             sc = _unwrap(api.sale_center_info(sess, spu_id, bid_type=bt))
+            _raise_if_blocked(sc, f"卖家渠道(bidType={bt})")
             if str(sc.get("code")) == "200":
                 sd = sc.get("data") or {}
                 article_num = article_num or str(sd.get("articleNumber") or "")
@@ -632,13 +666,16 @@ def _extract_channels(sess: Any, spu_id: int, gap_seconds: float) -> dict[str, A
                         p = _fen_to_yuan(sku.get("price"))
                         if p is not None:
                             channel_skus.setdefault(c_bt, {})[sid] = p
+        except RuntimeError:
+            raise
         except Exception:
             pass
-        time.sleep(max(0.2, gap_seconds * 0.25))
+        time.sleep(max(0.2, gap_seconds * 0.5))
 
     income_skus: dict[int, dict[int, float]] = {}  # bidType -> {skuId: income_yuan}
     try:
         inc = _unwrap(api.income_info(sess, spu_id))
+        _raise_if_blocked(inc, "预计收入")
         if str(inc.get("code")) == "200":
             for grp in (inc.get("data") or []):
                 if not isinstance(grp, dict) or grp.get("bidType") is None:
@@ -649,6 +686,8 @@ def _extract_channels(sess: Any, spu_id: int, gap_seconds: float) -> dict[str, A
                         ip = _fen_to_yuan(item.get("incomePrice"))
                         if ip is not None:
                             income_skus.setdefault(g_bt, {})[int(item["skuId"])] = ip
+    except RuntimeError:
+        raise
     except Exception:
         pass
 
@@ -691,6 +730,7 @@ def fetch_product_pricing(spu_id: int, search_item: dict[str, Any], gap_seconds:
     sku_id = int(search_item.get("skuId") or 0)
 
     detail_resp = _unwrap(api.detail_v5(sess, spu_id, sku_id=sku_id, property_value_id=pvid))
+    _raise_if_blocked(detail_resp, "商品详情")
     detail_data = (detail_resp.get("data") or {}) if isinstance(detail_resp, dict) else {}
     detail = detail_data.get("detail") or {}
     price_block = detail_data.get("price") or {}
@@ -712,17 +752,19 @@ def fetch_product_pricing(spu_id: int, search_item: dict[str, Any], gap_seconds:
     else:
         sale_price_max = sale_price
 
-    time.sleep(max(0.2, gap_seconds * 0.25))
+    time.sleep(max(0.2, gap_seconds * 0.5))
     channels = _extract_channels(sess, spu_id, gap_seconds)
     if sale_price is None:
         sale_price = channels.get("normal_price") or channels.get("lightning_price")
 
-    time.sleep(max(0.2, gap_seconds * 0.25))
+    time.sleep(max(0.2, gap_seconds * 0.5))
     sold_resp = _unwrap(api.last_sold_list(sess, spu_id, limit=50, property_value_id=pvid))
+    _raise_if_blocked(sold_resp, "历史成交")
     sold_data = (sold_resp.get("data") or {}) if isinstance(sold_resp, dict) else {}
     sold_rows = sold_data.get("list") or []
     if not sold_rows and not sold_data.get("priceTrendPointList") and pvid:
         sold_resp = _unwrap(api.last_sold_list(sess, spu_id, limit=50, property_value_id=0))
+        _raise_if_blocked(sold_resp, "历史成交")
         sold_data = (sold_resp.get("data") or {}) if isinstance(sold_resp, dict) else {}
         sold_rows = sold_data.get("list") or []
 

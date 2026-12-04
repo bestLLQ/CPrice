@@ -1,9 +1,9 @@
 """5.72 HTTP 客户端：会话头 + newSign + 信封 + 响应解密。"""
 import gzip
 import json
+import os
+import threading
 import time
-import urllib.request
-import urllib.error
 from dataclasses import dataclass, field
 
 from .crypto.sign import sign_body, uuid_from_jwt
@@ -13,6 +13,10 @@ from .crypto.resp import decrypt_response
 HOST = "https://app.dewu.com"
 
 SKIP = {"host", "content-length", "accept-encoding", "connection", "content-type"}
+
+# curl 的 -w 输出必须能和响应体区分开。放在最后并用 rfind 解析，
+# 这样即使响应体里出现同名文本也不会误判。
+_HTTP_CODE_MARK = "\n__CPRICE_HTTP_CODE__"
 
 
 def load_headers(path: str) -> dict:
@@ -24,6 +28,128 @@ def load_headers(path: str) -> dict:
             k, v = line.split(":", 1)
             h[k.strip()] = v.strip()
     return h
+
+
+def failure_kind(status: int, obj) -> str:
+    """把 HTTP/业务错误码归因为可操作的类别，避免把 403 一律当成封号。"""
+    body = obj if isinstance(obj, dict) else {}
+    code = str(body.get("code") if body.get("code") is not None else "")
+    msg = str(body.get("msg") or body.get("message") or body.get("error") or "")
+    try:
+        http = int(status or 0)
+    except (TypeError, ValueError):
+        http = 0
+
+    if http == 0:
+        return "transport"
+    if code == "485" or http == 485:
+        return "captcha_required"
+    if code == "BANNED" or "BANNED" in msg.upper():
+        return "banned"
+    if http == 401 or code == "401":
+        return "auth_expired"
+    if http == 429 or code == "429" or "频繁" in msg or "稍后" in msg:
+        return "rate_limited"
+    if http == 403 or code == "403":
+        if "设备" in msg or "环境" in msg:
+            return "device_rejected"
+        return "forbidden"
+    if http != 200:
+        return "http_error"
+    if code not in ("", "0", "200"):
+        return "business_error"
+    return ""
+
+
+def failure_message(status: int, obj) -> str:
+    """返回带 HTTP 状态和归因的中文错误信息，供后端直接展示。"""
+    body = obj if isinstance(obj, dict) else {}
+    code = body.get("code")
+    msg = str(body.get("msg") or body.get("message") or "").strip()
+    kind = failure_kind(status, body)
+    detail = f"HTTP {status}" + (f" / code={code}" if code is not None else "")
+    if msg:
+        detail += f" / {msg}"
+    hints = {
+        "transport": "网络请求失败，请检查本机网络或代理",
+        "captcha_required": "得物要求过码，请完成验证码后重试",
+        "banned": "接口返回 BANNED，设备环境已被拒绝",
+        "auth_expired": "登录已过期，请重新登录",
+        "rate_limited": "请求过于频繁，已触发风控冷却，请 60~90 秒后再试",
+        "device_rejected": "设备环境异常，请重建身份或重新登录",
+        "forbidden": "403 常见原因是请求过快触发风控，或当前电脑出口 IP/代理被风控（同一账号真机正常时多为后者；可关闭 VPN/代理或换网络后重试，不是账号被封）",
+        "http_error": "上游接口返回异常状态",
+        "business_error": "业务请求失败",
+    }
+    hint = hints.get(kind)
+    return f"{detail}（{hint}）" if hint else detail
+
+
+def _coerce_body(obj) -> dict:
+    if isinstance(obj, dict):
+        return obj
+    if isinstance(obj, (bytes, bytearray)):
+        text = bytes(obj).decode("utf-8", "replace").strip()
+    else:
+        text = str(obj or "").strip()
+    if not text:
+        return {}
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+    return {"msg": text[:500]}
+
+
+class RequestPacer:
+    """进程级请求节流器，所有 Session 实例共享。
+
+    100 条商品补全时如果按 0.25s 连续发请求，会达到约 4 req/s，
+    得物服务端会直接返回 403「请求已拒绝」。这里做两件事：
+    1. 全进程任意两次上游请求至少间隔 ``CPRICE_MIN_REQUEST_INTERVAL`` 秒；
+    2. 命中 403/429 后进入 ``CPRICE_403_COOLDOWN`` 秒冷却，再自动重试一次。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._next_at = 0.0
+        self._cooldown_until = 0.0
+
+    @staticmethod
+    def _env_float(name: str, default: float) -> float:
+        try:
+            return max(0.0, float(os.environ.get(name) or default))
+        except (TypeError, ValueError):
+            return default
+
+    @property
+    def interval(self) -> float:
+        return self._env_float("CPRICE_MIN_REQUEST_INTERVAL", 1.2)
+
+    def wait(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            target = max(now, self._next_at, self._cooldown_until)
+            self._next_at = target + self.interval
+        delay = target - now
+        if delay > 0:
+            time.sleep(delay)
+
+    def cool_down(self, seconds: float | None = None) -> float:
+        sec = self._env_float("CPRICE_403_COOLDOWN", 75.0) if seconds is None else seconds
+        with self._lock:
+            self._cooldown_until = max(self._cooldown_until, time.monotonic() + sec)
+        return sec
+
+    def reset(self) -> None:
+        with self._lock:
+            self._next_at = 0.0
+            self._cooldown_until = 0.0
+
+
+PACER = RequestPacer()
 
 
 @dataclass
@@ -60,6 +186,12 @@ class Session:
         token = st.get("x_auth_token") or ""
         login_token = st.get("login_token") or ""
         adi_pool = st.get("adi_pool") or [st.get("adi", "")]
+        # 会话里保存的 skc 必须原样复用（5.72 实测为 21 位，会话内固定）。
+        # 只有缺失时才补 21 位；不能每次启动随机改 skc，否则同账号会被
+        # 服务端识别为“设备环境变化”并返回 403。
+        skc = str(st.get("skc") or st.get("skc_signed") or "").strip()
+        if not skc:
+            skc = new_skc(21)
         headers = {
             "ltk": new_ltk(st.get("ltk_suffix") or ""),
             "app_build": "5.72.0.10",
@@ -81,8 +213,9 @@ class Session:
             "SK": st.get("sk", ""),
             "edk": edk,
             "dps": "1", "sks": "1,adwx",
-            "skc": st.get("skc") or new_skc(36),
-            "adi": adi_pool[0],
+            "skc": skc,
+            "adi": adi_pool[0] if adi_pool else "",
+            "Cookie": ("duToken=" + login_token) if login_token else "",
         }
         proxy = proxy if proxy is not None else os.environ.get("DEWU_PROXY", "")
         return cls(headers=headers, jwt_uuid=uuid_from_jwt(token), proxy=proxy)
@@ -117,7 +250,8 @@ class Session:
         payload = json.dumps(
             build_envelope(body) if encrypt else body,
             separators=(",", ":")).encode()
-        cmd = ["curl", "-s", "-m", "30", "--compressed"]
+        cmd = ["curl", "-sS", "-m", "30", "--compressed",
+               "-w", _HTTP_CODE_MARK + "%{http_code}"]
         if self.proxy:
             cmd += ["-x", self.proxy]
         cmd += ["-X", "POST", HOST + path, "--data-binary", "@-"]
@@ -125,15 +259,75 @@ class Session:
             if v != "":
                 cmd += ["-H", "%s: %s" % (k, v)]
         r = subprocess.run(cmd, input=payload, capture_output=True)
-        raw = r.stdout
-        status = 200
+        raw = r.stdout or b""
+        status = 0
+        mark = _HTTP_CODE_MARK.encode()
+        idx = raw.rfind(mark)
+        if idx >= 0:
+            status_bytes = raw[idx + len(mark):].strip()
+            raw = raw[:idx]
+            if raw.endswith(b"\n"):
+                raw = raw[:-1]
+            try:
+                status = int(status_bytes or b"0")
+            except ValueError:
+                status = 0
+
+        if r.returncode != 0:
+            err = (r.stderr or b"").decode("utf-8", "replace").strip()
+            msg = err or f"curl exit code {r.returncode}"
+            return 0, json.dumps(
+                {"code": 0, "msg": "网络请求失败: " + msg, "error": True},
+                ensure_ascii=False).encode()
         if raw[:2] == b"\x1f\x8b":
-            raw = gzip.decompress(raw)
+            try:
+                raw = gzip.decompress(raw)
+            except OSError:
+                pass
         return status, raw
 
     def call(self, path: str, body: dict, encrypt: bool = True):
-        status, raw = self.post(path, body, encrypt=encrypt)
-        obj, kind = decrypt_response(raw)
-        from .banned import check_banned
-        check_banned(obj)
+        status = 0
+        raw = b""
+        obj: dict = {}
+        kind = "json"
+        kind_error = ""
+        # 403/429 最常见原因是短时间请求过多。冷却后只重试一次；仍失败则把
+        # 明确错误交给上层，避免 100 条任务继续打出几百个必然失败的请求。
+        for attempt in range(2):
+            PACER.wait()
+            status, raw = self.post(path, body, encrypt=encrypt)
+            if status == 0:
+                obj, kind = _coerce_body(raw), "transport-error"
+            else:
+                try:
+                    obj, kind = decrypt_response(raw)
+                except Exception as exc:  # noqa: BLE001
+                    # 403/429 等错误页通常是明文 JSON，解密必然失败。
+                    # 先尝试直接解析明文，保留服务端真实 msg，而不是报
+                    # “响应解密失败”掩盖 403 原因。
+                    parsed = _coerce_body(raw)
+                    if not parsed:
+                        parsed = {"code": status, "msg": f"响应解密失败: {exc}",
+                                  "error": True}
+                    obj, kind = parsed, "decode-error"
+                obj = _coerce_body(obj)
+
+            from .banned import check_banned
+            check_banned(obj)
+            kind_error = failure_kind(status, obj)
+
+            retryable = kind_error == "rate_limited" or (
+                status == 403 and kind_error not in ("banned", "device_rejected", "auth_expired")
+            )
+            if attempt == 0 and retryable:
+                PACER.cool_down()
+                continue
+            break
+
+        if isinstance(obj, dict):
+            if status not in (0, 200):
+                obj.setdefault("_http_status", status)
+            if kind_error:
+                obj.setdefault("_error_kind", kind_error)
         return {"http": status, "kind": kind, "body": obj}

@@ -656,7 +656,7 @@ def api_sourcing_refresh_history(task_id: str | None = None, spu_id: int | None 
     cfg = db.get_settings()
     gap = float(cfg.get("request_gap_seconds") or 2.0)
     try:
-        stat = sourcing.refresh_history_for_rows(rows, gap_seconds=min(gap, 1.0))
+        stat = sourcing.refresh_history_for_rows(rows, gap_seconds=max(gap, 1.2))
     except Exception as exc:
         return JSONResponse({"ok": False, "msg": str(exc)}, status_code=500)
     for row in rows:

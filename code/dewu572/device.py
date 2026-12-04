@@ -4,7 +4,7 @@
 edk 与登录时设备 uuid 绑定，换设备需要重新登录，所以这里只重置会话级指纹。
 
 长度对齐 5.72 抓包：
-  skc       42 位 base62
+  skc       21 位 base62（5.72 抓包实测，会话内固定）
   adi       44 位 b64url(32B)
   ltk       41 位，末 6 位 suffix 沿用会话首值
   shumeiid  62 位 = 14 位时间戳 + 48 位设备指纹
@@ -28,7 +28,7 @@ def _b62(value, length):
     return "".join(reversed(out))
 
 
-def new_skc(n=42):
+def new_skc(n=21):
     return "".join(secrets.choice(ALT) for _ in range(n))
 
 
@@ -54,7 +54,7 @@ def new_shumeiid(fingerprint=None):
 def rotate(headers, rotate_fingerprint=True):
     """返回重置后的请求头副本；edk/登录 token/机型保持不变。"""
     h = dict(headers)
-    h["skc"] = new_skc(42)
+    h["skc"] = new_skc(21)
     h["adi"] = new_adi()
     old_ltk = h.get("ltk", "")
     suffix = old_ltk[34:40] if len(old_ltk) == 41 else ""

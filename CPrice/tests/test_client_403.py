@@ -1,0 +1,154 @@
+"""403/HTTP 状态与请求节流的回归测试。"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+for p in (str(ROOT), str(ROOT.parent / "code")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+
+def _jwt(payload=None):
+    import base64
+
+    payload = payload or {"uuid": "a" * 32, "exp": 1999999999}
+    raw = json.dumps(payload, separators=(",", ":")).encode()
+    enc = base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    return "Bearer header." + enc + ".sig"
+
+
+def test_post_returns_real_http_status(monkeypatch):
+    from dewu572 import client
+
+    class Result:
+        returncode = 0
+        stdout = b'{"code":403,"msg":"request rejected"}\n__CPRICE_HTTP_CODE__403'
+        stderr = b""
+
+    monkeypatch.setattr("subprocess.run", lambda *a, **k: Result())
+    s = client.Session(jwt_uuid="a" * 32)
+    status, raw = s.post("/api/test", {"x": 1}, sign=False, encrypt=False)
+    assert status == 403
+    assert raw == b'{"code":403,"msg":"request rejected"}'
+
+
+def test_post_transport_failure_is_not_200(monkeypatch):
+    from dewu572 import client
+
+    class Result:
+        returncode = 6
+        stdout = b""
+        stderr = b"Could not resolve host"
+
+    monkeypatch.setattr("subprocess.run", lambda *a, **k: Result())
+    s = client.Session(jwt_uuid="a" * 32)
+    status, raw = s.post("/api/test", {"x": 1}, sign=False, encrypt=False)
+    assert status == 0
+    assert json.loads(raw)["code"] == 0
+
+
+def test_failure_kind_does_not_treat_403_as_banned():
+    from dewu572.client import failure_kind
+
+    assert failure_kind(403, {"code": 403, "msg": "请求已拒绝"}) == "forbidden"
+    assert failure_kind(403, {"code": 403, "msg": "操作过于频繁"}) == "rate_limited"
+    assert failure_kind(403, {"code": 403, "msg": "当前设备环境存在异常"}) == "device_rejected"
+    assert failure_kind(401, {"code": 401}) == "auth_expired"
+    assert failure_kind(0, {}) == "transport"
+
+
+def test_call_cools_down_and_retries_403_once(monkeypatch):
+    from dewu572 import client
+
+    monkeypatch.setenv("CPRICE_MIN_REQUEST_INTERVAL", "0")
+    monkeypatch.setenv("CPRICE_403_COOLDOWN", "0")
+    client.PACER.reset()
+    responses = [
+        (403, '{"code":403,"msg":"请求已拒绝","error":true}'.encode("utf-8")),
+        (200, b'{"code":200,"data":{"ok":true}}'),
+    ]
+    seen = []
+
+    def fake_post(self, path, body, **kwargs):
+        seen.append(path)
+        return responses.pop(0)
+
+    monkeypatch.setattr(client.Session, "post", fake_post)
+    monkeypatch.setattr(client, "decrypt_response",
+                        lambda raw: (json.loads(raw), "json"))
+    try:
+        result = client.Session(jwt_uuid="a" * 32).call("/api/test", {})
+    finally:
+        client.PACER.reset()
+    assert len(seen) == 2
+    assert result["http"] == 200
+    assert result["body"]["code"] == 200
+
+
+def test_from_device_reuses_skc_and_sends_cookie(monkeypatch, tmp_path):
+    from dewu572 import client
+
+    token = _jwt()
+    session = {
+        "uuid": "a" * 32, "oaid": "b" * 16, "sk": "s" * 92,
+        "skc": "c" * 21, "adi_pool": ["Z" * 43 + "="],
+        "ltk_suffix": "abc123",
+        "shumeiid": "20260101000000" + "d" * 48,
+        "x_auth_token": token, "login_token": "login-token",
+    }
+    sf = tmp_path / "session.json"
+    pf = tmp_path / "device_profile.json"
+    sf.write_text(json.dumps(session), encoding="utf-8")
+    pf.write_text(json.dumps({"device_trait": "KB2000"}), encoding="utf-8")
+    s = client.Session.from_device(str(sf), str(pf))
+    assert s.headers["skc"] == "c" * 21
+    assert s.headers["Cookie"] == "duToken=login-token"
+    assert len(s.headers["ltk"]) == 41
+
+
+def test_plaintext_403_keeps_server_message(monkeypatch):
+    """403 错误页是明文，解密失败时也必须保留服务端 msg。"""
+    from dewu572 import client
+
+    monkeypatch.setenv("CPRICE_MIN_REQUEST_INTERVAL", "0")
+    monkeypatch.setenv("CPRICE_403_COOLDOWN", "0")
+    client.PACER.reset()
+    calls = []
+
+    def fake_post(self, path, body, **kwargs):
+        calls.append(path)
+        return 403, '{"code":403,"msg":"请求已拒绝"}'.encode("utf-8")
+
+    def boom(raw):
+        raise ValueError("decrypt failed")
+
+    monkeypatch.setattr(client.Session, "post", fake_post)
+    monkeypatch.setattr(client, "decrypt_response", boom)
+    try:
+        result = client.Session(jwt_uuid="a" * 32).call("/api/test", {})
+    finally:
+        client.PACER.reset()
+
+    assert result["http"] == 403
+    assert result["body"]["msg"] == "请求已拒绝"
+    assert result["body"]["_error_kind"] == "forbidden"
+    assert result["body"]["_http_status"] == 403
+    assert len(calls) == 2  # 403 冷却后只重试一次
+
+
+def test_raise_if_blocked_covers_transport_and_5xx():
+    from backend import dewu_bridge
+
+    for status in (0, 302, 401, 403, 429, 500, 502):
+        try:
+            dewu_bridge._raise_if_blocked(
+                {"_http_status": status, "code": 0, "msg": "x"}, "测试")
+        except RuntimeError:
+            continue
+        raise AssertionError(f"HTTP {status} 应被当作错误抛出")
+
+    # 普通业务响应（没有 HTTP 元数据）不能误报。
+    dewu_bridge._raise_if_blocked({"code": 200, "data": []}, "测试")

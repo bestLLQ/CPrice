@@ -129,7 +129,7 @@ def new_identity(profile):
         "oaid": oaid,
         "sk": profile["sk"],
         "shumeiid": new_shumeiid(fp),
-        "skc": new_skc(42),
+        "skc": new_skc(21),
         "ltk_suffix": suffix,
         "adi": new_adi(),
         "edk": edk,

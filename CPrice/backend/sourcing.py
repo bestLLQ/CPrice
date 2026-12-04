@@ -225,6 +225,7 @@ def fetch_sold_history_detail(spu_id: int, limit: int = 100, history_day: int = 
 
     sess = dewu_bridge.get_session()
     resp = dewu_bridge._unwrap(api.last_sold_list(sess, spu_id, limit=limit, history_day=history_day))
+    dewu_bridge._raise_if_blocked(resp, f"近{limit}件成交明细(SPU {spu_id})")
     data = resp.get("data") or {}
     summary = summarize_sold_history(data)
 
@@ -288,8 +289,9 @@ def refresh_history_for_rows(rows: list[dict[str, Any]], gap_seconds: float = 1.
         if not spu_id:
             continue
         if spu_id not in cache:
-            time.sleep(max(0.2, gap_seconds * 0.25))
+            time.sleep(max(0.2, gap_seconds * 0.5))
             resp = dewu_bridge._unwrap(api.last_sold_list(sess, spu_id, limit=100, history_day=180))
+            dewu_bridge._raise_if_blocked(resp, f"近100件成交(SPU {spu_id})")
             cache[spu_id] = summarize_sold_history(resp.get("data") or {})
         apply_history_to_row(row, cache[spu_id])
 
@@ -302,13 +304,16 @@ def refresh_history_for_rows(rows: list[dict[str, Any]], gap_seconds: float = 1.
             continue
         key = (spu_id, sid)
         if key not in bargain_cache:
-            time.sleep(max(0.2, gap_seconds * 0.25))
+            time.sleep(max(0.2, gap_seconds * 0.5))
             try:
                 q_resp = dewu_bridge._unwrap(api.query_sku_price_list(sess, spu_id, sid))
+                dewu_bridge._raise_if_blocked(q_resp, f"推荐还价(SPU {spu_id})")
                 q_list = ((q_resp.get("data") or {}).get("skuPriceList") or [])
                 hit = next((x for x in q_list if isinstance(x, dict) and int(x.get("skuId") or 0) == sid),
                            q_list[0] if q_list else None)
                 bargain_cache[key] = parse_bargain_estimate(hit) if isinstance(hit, dict) else None
+            except RuntimeError:
+                raise
             except Exception:
                 bargain_cache[key] = None
         if bargain_cache[key]:
@@ -321,14 +326,17 @@ def refresh_history_for_rows(rows: list[dict[str, Any]], gap_seconds: float = 1.
         if not spu_id or "article_numbers" in row:
             continue
         if spu_id not in art_cache:
-            time.sleep(max(0.2, gap_seconds * 0.25))
+            time.sleep(max(0.2, gap_seconds * 0.5))
             try:
                 det = dewu_bridge._unwrap(api.detail_v5(sess, spu_id))
+                dewu_bridge._raise_if_blocked(det, f"商品详情(SPU {spu_id})")
                 dd = (det.get("data") or {}).get("detail") or {}
                 art_cache[spu_id] = {
                     "article_number": str(dd.get("articleNumber") or ""),
                     "article_numbers": [str(x) for x in (dd.get("articleNumbers") or []) if x],
                 }
+            except RuntimeError:
+                raise
             except Exception:
                 art_cache[spu_id] = None
         info = art_cache[spu_id]
@@ -391,12 +399,15 @@ def analyze_spu_sourcing(
 
     # 1.5) 商品详情：主货号 articleNumber + 辅助货号 articleNumbers
     article_numbers: list[str] = []
-    time.sleep(max(0.2, gap_seconds * 0.25))
+    time.sleep(max(0.2, gap_seconds * 0.5))
     try:
         det = dewu_bridge._unwrap(api.detail_v5(sess, spu_id))
+        dewu_bridge._raise_if_blocked(det, "商品详情")
         dd = (det.get("data") or {}).get("detail") or {}
         article_number = str(dd.get("articleNumber") or article_number)
         article_numbers = [str(x) for x in (dd.get("articleNumbers") or []) if x]
+    except RuntimeError:
+        raise
     except Exception:
         pass
 
@@ -405,6 +416,7 @@ def analyze_spu_sourcing(
     seen_sids: set[int] = set()
     try:
         sel = dewu_bridge._unwrap(api.sku_selector(sess, spu_id, scene="BUY"))
+        dewu_bridge._raise_if_blocked(sel, "尺码列表")
         if str(sel.get("code")) == "200":
             for s in ((sel.get("data") or {}).get("skuList") or []):
                 if not isinstance(s, dict) or not s.get("skuId"):
@@ -419,6 +431,8 @@ def analyze_spu_sourcing(
                     if str(s.get(k) or "").strip()
                 ]
                 skus.append({"sku_id": sid, "size": " / ".join(dict.fromkeys(pv_parts)) or str(sid)})
+    except RuntimeError:
+        raise
     except Exception:
         pass
 
@@ -427,8 +441,9 @@ def analyze_spu_sourcing(
             skus.append({"sku_id": sid, "size": row.get("size") or str(sid)})
 
     # 3) Sales velocity (last 100 sold records) & historical high / low / avg / 30d / 180d low
-    time.sleep(max(0.2, gap_seconds * 0.25))
+    time.sleep(max(0.2, gap_seconds * 0.5))
     sold_resp = dewu_bridge._unwrap(api.last_sold_list(sess, spu_id, limit=100, history_day=180))
+    dewu_bridge._raise_if_blocked(sold_resp, "近100件成交")
     hist = summarize_sold_history((sold_resp.get("data") or {}) if isinstance(sold_resp, dict) else {})
     sold_count = hist["sold_count"]
     sold_100_hours = hist["sold_100_hours"]
@@ -455,9 +470,10 @@ def analyze_spu_sourcing(
         dom_instant_income = srow.get("instant_income")
 
         # 4) buy_layer_multi(num=5) for overseas & domestic buyer prices, stock, and 1st/2nd/3rd ranks
-        time.sleep(max(0.2, gap_seconds * 0.25))
+        time.sleep(max(0.2, gap_seconds * 0.5))
         requested_qty = 5
         multi_resp = dewu_bridge._unwrap(api.buy_layer_multi(sess, sid, spu_id, num=requested_qty))
+        dewu_bridge._raise_if_blocked(multi_resp, "购买渠道")
         mdata = (multi_resp.get("data") or {}) if isinstance(multi_resp, dict) else {}
         toast = str(mdata.get("toast") or "")
         md_channels = (mdata.get("multiDetail") or {}).get("channelInfos") or []
@@ -514,7 +530,7 @@ def analyze_spu_sourcing(
         # 5) Bargain querySkuPriceList — 推荐还价 + 预计匹配耗时（所有模式都获取）
         bargain_info = {"suggest_price": None, "max_buyer_price": None, "min_bid_price": None,
                         "estimate_text": "", "is_24h_match": False, "match_hours": None}
-        time.sleep(max(0.2, gap_seconds * 0.25))
+        time.sleep(max(0.2, gap_seconds * 0.5))
         try:
             q_resp = dewu_bridge._unwrap(api.query_sku_price_list(sess, spu_id, sid))
             q_list = ((q_resp.get("data") or {}).get("skuPriceList") or [])

@@ -40,7 +40,8 @@ def test_session_call_invokes_guard(monkeypatch):
         client.Session().call("/api/test", {})
     finally:
         banned.set_guard(None)
-    assert hits == [{"code": "BANNED"}]
+    # call() 会就地补充 _error_kind，供上层展示；核心断言是 BANNED 被拦截。
+    assert len(hits) == 1 and hits[0]["code"] == "BANNED"
 
 
 def test_install_registers_guard():
