@@ -238,3 +238,40 @@ def test_ensure_profile_honours_explicit_catalog_model(monkeypatch, tmp_path):
     assert prof["device_brand"] == "OnePlus"
     assert prof["screen_width"] == spec["screen_width"]
     assert identity.profile_problems(prof) == []
+
+
+def test_frozen_mint_logs_hex_code_cfg_hint_and_stderr(monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import identity
+
+    class _CfgCrash:
+        returncode = 3221226505  # 0xC0000409 STATUS_STACK_BUFFER_OVERRUN
+        stderr = b"fatal: unicorn longjmp aborted"
+
+    monkeypatch.setattr(identity, "is_frozen", lambda: True)
+    monkeypatch.setattr(identity.subprocess, "run", lambda *a, **k: _CfgCrash())
+
+    with caplog.at_level("WARNING", logger="backend.identity"):
+        assert identity.mint_sk() == ""
+
+    joined = "\n".join(caplog.messages)
+    assert "3221226505" in joined
+    assert "0xC0000409" in joined
+    assert "GUARD_CF" in joined
+    assert "unicorn longjmp aborted" in joined
+
+
+def test_harness_find_sk_mint_dir_uses_meipass_when_frozen(monkeypatch, tmp_path):
+    sm_dir = ROOT / "backend" / "sk_mint"
+    if str(sm_dir) not in sys.path:
+        sys.path.insert(0, str(sm_dir))
+    import harness
+
+    fake_meipass = tmp_path / "_MEI12345"
+    target = fake_meipass / "backend" / "sk_mint" / "assets"
+    target.mkdir(parents=True)
+    (target / "libszstone.so").write_bytes(b"\x7fELF")
+
+    monkeypatch.delenv("SZ_MINT_DIR", raising=False)
+    resolved = harness._find_sk_mint_dir(here=str(fake_meipass), meipass=str(fake_meipass))
+    assert Path(resolved) == fake_meipass / "backend" / "sk_mint"

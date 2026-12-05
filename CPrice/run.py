@@ -164,6 +164,18 @@ def _mint_sk_child(args: list[str]) -> int:
     """
     if len(args) != 1:
         return 2
+    # In windowed builds sys.stderr is None even when the parent attached a
+    # stderr pipe; bind fd 2 so Python tracebacks reach the parent's logs.
+    if sys.stderr is None:
+        try:
+            sys.stderr = os.fdopen(2, "w", encoding="utf-8", errors="replace", buffering=1)
+        except Exception:  # noqa: BLE001
+            pass
+    if sys.stdout is None:
+        try:
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
     from backend.identity import write_mint_result
 
     return 0 if write_mint_result(args[0]) else 1
@@ -199,16 +211,15 @@ def _warmup_prf() -> None:
 
 
 def main() -> int:
-    # The worker must not touch stdio setup / crash hooks: it talks over raw
-    # pipe file descriptors and exits with the parent.
+    # Internal worker subcommands must not contend with the parent over
+    # cprice.log / crash.log.
     if len(sys.argv) >= 2 and sys.argv[1] == "--prf-worker":
         return _prf_worker_child()
+    if len(sys.argv) >= 2 and sys.argv[1] == "--mint-sk-json":
+        return _mint_sk_child(sys.argv[2:])
 
     _ensure_stdio()
     _setup_crash_logging()
-
-    if len(sys.argv) >= 2 and sys.argv[1] == "--mint-sk-json":
-        return _mint_sk_child(sys.argv[2:])
 
     _configure_logging()
 

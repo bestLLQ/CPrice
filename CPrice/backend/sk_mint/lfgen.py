@@ -2,9 +2,22 @@
 
 import os, sys, io, json, struct, random, argparse, contextlib, zlib
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-sys.path.insert(0, os.path.join(HERE))
+def _find_sk_mint_dir():
+    env_dir = (os.environ.get('SZ_MINT_DIR') or '').strip()
+    base = os.path.dirname(os.path.abspath(__file__))
+    root = getattr(sys, '_MEIPASS', '')
+    candidates = [c for c in (env_dir, base) if c]
+    if root:
+        candidates.append(os.path.join(root, 'backend', 'sk_mint'))
+    for c in candidates:
+        if os.path.isfile(os.path.join(c, 'assets', 'libszstone.so')):
+            return c
+    return base
+
+
+HERE = _find_sk_mint_dir()
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 D = os.path.join(HERE, 'assets')
 for k, v in [('SZ_VFS', os.path.join(D, 'vfs.json')),
              ('SZ_POPEN', os.path.join(D, 'popen.json')),

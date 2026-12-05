@@ -340,6 +340,13 @@ def _load_mint_module():
     sm_dir = app_root() / "backend" / "sk_mint"
     if not sm_dir.is_dir():
         return None
+    assets = sm_dir / "assets"
+    os.environ.setdefault("SZ_MINT_DIR", str(sm_dir))
+    if assets.is_dir():
+        os.environ.setdefault("SZ_SO", str(assets / "libszstone.so"))
+        os.environ.setdefault("SZ_VFS", str(assets / "vfs.json"))
+        os.environ.setdefault("SZ_POPEN", str(assets / "popen.json"))
+        os.environ.setdefault("SZ_PROPS", str(assets / "props.json"))
     if str(sm_dir) not in sys.path:
         sys.path.insert(0, str(sm_dir))
     return importlib.import_module("mint")
@@ -385,7 +392,7 @@ def _mint_sk_subprocess() -> str:
             "env": env,
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
+            "stderr": subprocess.PIPE,
             "timeout": timeout,
             "check": False,
         }
@@ -404,7 +411,27 @@ def _mint_sk_subprocess() -> str:
             return ""
 
         if proc.returncode != 0:
-            logger.warning("SK mint child exited with code %s", proc.returncode)
+            code = proc.returncode
+            code_u32 = code & 0xFFFFFFFF
+            stderr_raw = getattr(proc, "stderr", b"") or b""
+            stderr_tail = (
+                stderr_raw.decode("utf-8", "replace").strip()[-400:]
+                if isinstance(stderr_raw, (bytes, bytearray))
+                else str(stderr_raw).strip()[-400:]
+            )
+            hint = ""
+            if code_u32 == 0xC0000409:
+                hint = " (Windows CFG/STATUS_STACK_BUFFER_OVERRUN; rebuild exe with GUARD_CF stripped)"
+            if stderr_tail:
+                logger.warning(
+                    "SK mint child exited with code %s (0x%08X)%s; stderr=%s",
+                    code, code_u32, hint, stderr_tail,
+                )
+            else:
+                logger.warning(
+                    "SK mint child exited with code %s (0x%08X)%s",
+                    code, code_u32, hint,
+                )
             return ""
         try:
             payload = json.loads(result_file.read_text(encoding="utf-8"))

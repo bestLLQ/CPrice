@@ -4,7 +4,20 @@ import struct, sys, os, math, time
 from unicorn import *
 from unicorn.arm64_const import *
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+def _find_sk_mint_dir(here=None, meipass=None):
+    env_dir = (os.environ.get('SZ_MINT_DIR') or '').strip()
+    base = os.path.dirname(os.path.abspath(__file__)) if here is None else here
+    root = getattr(sys, '_MEIPASS', '') if meipass is None else meipass
+    candidates = [c for c in (env_dir, base) if c]
+    if root:
+        candidates.append(os.path.join(root, 'backend', 'sk_mint'))
+    for c in candidates:
+        if os.path.isfile(os.path.join(c, 'assets', 'libszstone.so')):
+            return c
+    return base
+
+
+HERE = _find_sk_mint_dir()
 SO_DEFAULT = os.environ.get('SZ_SO', os.path.join(HERE, 'assets', 'libszstone.so'))
 
 STACK_BASE = 0x7f000000

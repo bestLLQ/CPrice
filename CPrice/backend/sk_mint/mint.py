@@ -2,7 +2,20 @@
 
 import os, sys, json, time, base64, random, hashlib, ssl, argparse, subprocess, urllib.request, urllib.error
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+def _find_sk_mint_dir():
+    env_dir = (os.environ.get('SZ_MINT_DIR') or '').strip()
+    base = os.path.dirname(os.path.abspath(__file__))
+    root = getattr(sys, '_MEIPASS', '')
+    candidates = [c for c in (env_dir, base) if c]
+    if root:
+        candidates.append(os.path.join(root, 'backend', 'sk_mint'))
+    for c in candidates:
+        if os.path.isfile(os.path.join(c, 'assets', 'libszstone.so')):
+            return c
+    return base
+
+
+HERE = _find_sk_mint_dir()
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 ASSETS = os.path.join(HERE, 'assets')

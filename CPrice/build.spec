@@ -70,6 +70,11 @@ pyz = PYZ(a.pure)
 if sys.platform.startswith("win"):
     exe = EXE(pyz, a.scripts, a.binaries, a.datas, [], name="CPrice", upx=False, console=False,
               icon=_icon_ico if os.path.exists(_icon_ico) else None)
+    # PyInstaller's Windows bootloader enables Control Flow Guard (/GUARD:CF),
+    # which aborts Unicorn's internal longjmp with 0xC0000409 (3221226505).
+    sys.path.insert(0, os.path.join(_root, "scripts"))
+    from disable_win_cfg import disable_guard_cf
+    disable_guard_cf(exe.name)
 else:
     exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="CPrice", console=False,
               icon=_icon_icns if os.path.exists(_icon_icns) else None)

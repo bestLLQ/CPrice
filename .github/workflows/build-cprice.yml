@@ -57,6 +57,37 @@ jobs:
       - name: Package
         run: pyinstaller build.spec --noconfirm --clean
 
+      - name: Verify Windows exe Unicorn & CFG
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          python scripts/disable_win_cfg.py --check dist/CPrice.exe
+          python -c @"
+          import base64, json, struct, subprocess, sys
+          hdr = struct.Struct('>I')
+          p = subprocess.Popen(
+              ['dist/CPrice.exe', '--prf-worker'],
+              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+          )
+          def rx():
+              raw = p.stdout.read(4)
+              assert len(raw) == 4, f'eof rc={p.poll()} err={p.stderr.read()!r}'
+              (n,) = hdr.unpack(raw)
+              return json.loads(p.stdout.read(n).decode('utf-8'))
+          def tx(obj):
+              b = json.dumps(obj).encode('utf-8')
+              p.stdin.write(hdr.pack(len(b)) + b)
+              p.stdin.flush()
+          hello = rx()
+          assert hello.get('ok') and hello.get('ready'), hello
+          tx({'op': 'encrypt', 'pt': base64.b64encode(b'hello-unicorn-cfg').decode(), 'iv': base64.b64encode(b'0123456789abcdef').decode()})
+          rep = rx()
+          assert rep.get('ok') and rep.get('data'), rep
+          tx({'op': 'bye'})
+          assert p.wait(timeout=15) == 0
+          print('Frozen Windows Unicorn PRF worker OK:', len(base64.b64decode(rep['data'])), 'bytes')
+          "@
+
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
