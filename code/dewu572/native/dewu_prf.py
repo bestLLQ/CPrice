@@ -33,7 +33,8 @@ iv16   = 16-byte IV. count = padded keybuf length (multiple of 8).
 """
 import os, sys, struct, pickle, json
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
+_HERE = (os.environ.get("SZ_PRF_DATA_DIR")
+         or os.path.dirname(os.path.abspath(__file__)))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 

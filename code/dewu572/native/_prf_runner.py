@@ -9,7 +9,8 @@ class CPU(base.CPU): pass
 
 # Load the full disassembly from the data file alongside this module.
 INSNS = {}
-_HERE = os.path.dirname(os.path.abspath(__file__))
+_HERE = (os.environ.get("SZ_PRF_DATA_DIR")
+         or os.path.dirname(os.path.abspath(__file__)))
 with open(os.path.join(_HERE, 'e268_insns.json'), 'r') as _f:
     _raw = json.load(_f)
 for _k, _v in _raw.items():

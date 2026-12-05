@@ -27,8 +27,39 @@ import sys
 from collections.abc import Mapping
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
+
+
+def _find_native_data_dir(*, here: str | None = None,
+                          meipass: str | None = None) -> str:
+    """Locate emulator data outside the PYZ in frozen builds.
+
+    ``code/`` is bundled as the ``code572`` data directory, while this package
+    may be imported from the PYZ archive.  In that case ``__file__`` points at
+    a path without ``libdusanwa_runtime.so`` and the backend silently degrades
+    to pure Python on Windows.  Prefer the real data directory.
+    """
+    base = _HERE if here is None else here
+    root = getattr(sys, "_MEIPASS", "") if meipass is None else meipass
+    candidates = [base]
+    if root:
+        candidates += [
+            os.path.join(root, "code572", "dewu572", "native"),
+            os.path.join(root, "dewu572", "native"),
+        ]
+    for candidate in candidates:
+        if (os.path.isfile(os.path.join(candidate, "e268_insns.json"))
+                and os.path.isfile(os.path.join(
+                    candidate, "libdusanwa_runtime.so"))):
+            return candidate
+    return base
+
+
+_NATIVE_DATA_DIR = _find_native_data_dir()
+# Consumed by dewu_prf / dewu_prf_unicorn / _prf_runner at import time.
+os.environ.setdefault("SZ_PRF_DATA_DIR", _NATIVE_DATA_DIR)
+for _path in (_NATIVE_DATA_DIR, _HERE):
+    if _path and _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import dewu_prf as _py_prf  # noqa: E402
 import dewu_x32 as x32  # noqa: E402
@@ -102,7 +133,7 @@ def _worker_backend():
 
 
 def _load_backend():
-    available = os.path.isfile(os.path.join(_HERE, "libdusanwa_runtime.so"))
+    available = os.path.isfile(os.path.join(_NATIVE_DATA_DIR, "libdusanwa_runtime.so"))
     if not available:
         logger.info("PRF backend: pure-python (runtime dump missing)")
         return _py_prf, "python"

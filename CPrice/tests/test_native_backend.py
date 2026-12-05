@@ -53,6 +53,26 @@ def test_running_platform_uses_expected_backend():
     from dewu572 import native
 
     if sys.platform.startswith("win"):
-        assert native.PRF_BACKEND == "python"
+        # In-process Unicorn can kill the interpreter on Windows, so the
+        # intended backend is the isolated worker; pure Python is the
+        # degraded fallback when Unicorn is unavailable.
+        assert native.PRF_BACKEND in {"python", "unicorn-worker"}
+        assert native.PRF_BACKEND != "unicorn"
     else:
         assert native.PRF_BACKEND in {"python", "unicorn"}
+
+
+def test_frozen_native_data_dir_uses_bundled_code572(tmp_path):
+    from dewu572 import native
+
+    frozen = tmp_path / "frozen"
+    data = frozen / "code572" / "dewu572" / "native"
+    data.mkdir(parents=True)
+    (data / "e268_insns.json").write_text("{}", encoding="utf-8")
+    (data / "libdusanwa_runtime.so").write_bytes(b"")
+
+    found = native._find_native_data_dir(
+        here=str(frozen / "dewu572" / "native"),
+        meipass=str(frozen),
+    )
+    assert Path(found) == data

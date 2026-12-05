@@ -30,7 +30,8 @@ from unicorn.arm64_const import (
     UC_ARM64_REG_X3, UC_ARM64_REG_X30, UC_ARM64_REG_SP, UC_ARM64_REG_PC,
 )
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
+_HERE = (os.environ.get("SZ_PRF_DATA_DIR")
+         or os.path.dirname(os.path.abspath(__file__)))
 _SO_PATH = os.path.join(_HERE, 'libdusanwa_runtime.so')
 _STATE_PATH = os.path.join(_HERE, 'e268_entry_state.pkl')
 
