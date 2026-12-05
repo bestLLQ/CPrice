@@ -3,9 +3,10 @@
     <header class="topbar">
       <div class="brand-title">
         <span>CPrice</span>
-        <div class="tabs" style="margin: 0 0 0 12px; width: 280px">
+        <div class="tabs" style="margin: 0 0 0 12px; width: 420px">
           <button class="tab-btn" :class="{ active: activeTab === 'brand' }" @click="activeTab = 'brand'">品牌核价</button>
           <button class="tab-btn" :class="{ active: activeTab === 'sourcing' }" @click="activeTab = 'sourcing'">全站选品找货</button>
+          <button class="tab-btn" :class="{ active: activeTab === 'deepseek' }" @click="activeTab = 'deepseek'">验证码 / DeepSeek</button>
         </div>
       </div>
       <div class="row">
@@ -19,6 +20,7 @@
     </header>
 
     <SourcingTab v-if="activeTab === 'sourcing'" />
+    <DeepSeekTab v-if="activeTab === 'deepseek'" />
 
     <div v-show="activeTab === 'brand'" class="grid-2">
       <!-- 左侧控制台 -->
@@ -323,6 +325,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import TrendModal from './components/TrendModal.vue'
 import BuyPriceModal from './components/BuyPriceModal.vue'
 import SourcingTab from './components/SourcingTab.vue'
+import DeepSeekTab from './components/DeepSeekTab.vue'
 import StickyHScroll from './components/StickyHScroll.vue'
 
 const activeTab = ref('brand')

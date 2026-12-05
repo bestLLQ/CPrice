@@ -12,6 +12,29 @@ DEFAULT_CUSTOM_KEYWORDS = [
     "定制", "客制", "私人订制", "DIY", "diy", "手绘", "改色", "刻字", "专属定制", "来图定制",
 ]
 
+DEFAULT_DEEPSEEK = {
+    "enabled": False,
+    "api_key": "",
+    "base_url": "https://api.deepseek.com",
+    "model": "deepseek-flash",
+    "timeout": 20,
+}
+
+
+def _normalize_deepseek(raw: Any) -> dict[str, Any]:
+    out = dict(DEFAULT_DEEPSEEK)
+    if isinstance(raw, dict):
+        out["enabled"] = bool(raw.get("enabled"))
+        for key in ("api_key", "base_url", "model"):
+            value = str(raw.get(key) or "").strip()
+            if value:
+                out[key] = value
+        try:
+            out["timeout"] = max(5.0, min(120.0, float(raw.get("timeout") or 20)))
+        except (TypeError, ValueError):
+            pass
+    return out
+
 
 def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(str(db_file()), check_same_thread=False)
@@ -108,6 +131,7 @@ def init_db() -> None:
                     "request_gap_seconds": 3.0,
                     "max_pages_per_query": 2,
                     "max_products_per_query": 40,
+                    "deepseek": dict(DEFAULT_DEEPSEEK),
                 }, ensure_ascii=False)),
             )
 
@@ -117,12 +141,15 @@ def get_settings() -> dict[str, Any]:
     with _connect() as conn:
         row = conn.execute("SELECT value_json FROM settings WHERE key = 'config'").fetchone()
         if row:
-            return json.loads(row["value_json"])
+            cfg = json.loads(row["value_json"])
+            cfg["deepseek"] = _normalize_deepseek(cfg.get("deepseek"))
+            return cfg
     return {
         "custom_keywords": list(DEFAULT_CUSTOM_KEYWORDS),
         "request_gap_seconds": 3.0,
         "max_pages_per_query": 2,
         "max_products_per_query": 40,
+        "deepseek": dict(DEFAULT_DEEPSEEK),
     }
 
 
@@ -135,6 +162,8 @@ def save_settings(data: dict[str, Any]) -> dict[str, Any]:
         "max_pages_per_query": max(1, min(20, int(data.get("max_pages_per_query", cur["max_pages_per_query"])))),
         "max_products_per_query": max(1, min(500, int(data.get("max_products_per_query", cur["max_products_per_query"])))),
     })
+    if "deepseek" in data:
+        cur["deepseek"] = _normalize_deepseek(data.get("deepseek"))
     with _connect() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('config', ?)",

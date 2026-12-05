@@ -70,11 +70,20 @@ class TaskStartReq(BaseModel):
     categories: list[dict[str, Any]] = []
 
 
+class DeepSeekSettings(BaseModel):
+    enabled: bool = False
+    api_key: str = ""
+    base_url: str = "https://api.deepseek.com"
+    model: str = "deepseek-flash"
+    timeout: float = 20
+
+
 class SettingsReq(BaseModel):
     custom_keywords: list[str] | None = None
     request_gap_seconds: float | None = None
     max_pages_per_query: int | None = None
     max_products_per_query: int | None = None
+    deepseek: DeepSeekSettings | None = None
 
 
 class SourcingStartReq(BaseModel):
@@ -563,6 +572,18 @@ def api_get_settings():
 def api_save_settings(req: SettingsReq):
     saved = db.save_settings(req.model_dump(exclude_none=True))
     return {"ok": True, "settings": saved}
+
+
+@app.post("/api/deepseek/test")
+def api_deepseek_test(req: DeepSeekSettings | None = None):
+    """测试 DeepSeek 连通性（优先用请求里的配置，否则用已保存配置）。"""
+    from . import captcha_guard
+
+    raw = req.model_dump() if req is not None else None
+    try:
+        return captcha_guard.test_deepseek(raw)
+    except Exception as exc:  # noqa: BLE001 - 组件缺失也要回结构化错误
+        return {"ok": False, "msg": f"验证码组件不可用: {exc}"[:300]}
 
 
 # ---------------------------------------------------------------------------

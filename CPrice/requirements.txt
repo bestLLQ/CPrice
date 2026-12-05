@@ -8,3 +8,7 @@ platformdirs>=4.2.0
 pywebview>=5.1
 pycryptodome>=3.20.0
 unicorn>=2.0.0
+# 485 自动过验证码（captcha 组件）
+numpy>=1.26.0
+playwright>=1.40.0
+# 安装后还需下载浏览器内核：python -m playwright install chromium

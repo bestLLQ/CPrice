@@ -20,7 +20,8 @@ datas = [
     (os.path.join(_root, "backend", "sk_mint"), "backend/sk_mint"),
 ]
 binaries, hidden = [], []
-for pkg in ("unicorn", "webview", "pythonnet", "clr_loader", "Crypto", "PIL", "openpyxl"):
+for pkg in ("unicorn", "webview", "pythonnet", "clr_loader", "Crypto", "PIL", "openpyxl",
+            "numpy", "playwright"):
     try:
         d, b, h = collect_all(pkg)
         datas += d
@@ -29,7 +30,8 @@ for pkg in ("unicorn", "webview", "pythonnet", "clr_loader", "Crypto", "PIL", "o
     except Exception:
         pass
 
-for dep in ("uvicorn", "fastapi", "starlette", "pydantic", "pydantic_core", "anyio"):
+for dep in ("uvicorn", "fastapi", "starlette", "pydantic", "pydantic_core", "anyio",
+            "captcha"):
     try:
         hidden += collect_submodules(dep)
     except Exception:
@@ -41,6 +43,11 @@ hidden += [
     # top-level modules inside backend/sk_mint (added to sys.path at runtime)
     "mint", "lfgen", "harness", "libargs",
     "dewu572.banned",
+    # 485 自动过码（code/captcha 随 datas 打包，此处保证懒加载子模块进 PYZ）
+    "captcha", "captcha.api", "captcha.flow", "captcha.models", "captcha.vlm",
+    "captcha.page", "captcha.images", "captcha.type3", "captcha.track",
+    "captcha.offline_d", "captcha.rotate", "captcha.slide",
+    "captcha._vendor", "captcha._vendor.envelope", "captcha._vendor.cipher",
     # PRF backends are imported lazily by dewu572.native.__init__.
     "dewu572.native.dewu_prf_unicorn",
     "dewu572.native.prf_worker",
@@ -52,7 +59,7 @@ hidden += [
 # binaries into the package when the build machine happens to have them.
 excludes = [
     "PySide6", "PyQt5", "PyQt6", "qtpy",
-    "numpy", "scipy", "pandas", "matplotlib",
+    "scipy", "pandas", "matplotlib",
     "IPython", "jupyter", "pytest", "Crypto.SelfTest",
 ]
 

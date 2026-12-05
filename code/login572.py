@@ -375,7 +375,7 @@ def captcha_runs_dir():
     return d
 
 
-def solve_485(sid, ident, ident_profile):
+def solve_485(sid, ident, ident_profile, vlm_config=None, vlm_mode="auto"):
     try:
         from captcha.api import app_call
         from captcha.flow import solve_challenge
@@ -402,12 +402,14 @@ def solve_485(sid, ident, ident_profile):
     if resp.get("code") != 1:
         return {"ok": False, "resp": resp}
     ch = parse_challenge(resp)
-    path = local_config_path()
+    if vlm_config is None:
+        path = local_config_path()
+        vlm_config = VlmConfig.from_env(config_path=path if path.is_file() else None)
     result = solve_challenge(
         ch, sk=ident["sk"], device=dev, submit=True,
         workdir=captcha_runs_dir() / ("login_" + time.strftime("%H%M%S")),
-        vlm_mode="auto",
-        vlm_config=VlmConfig.from_env(config_path=path if path.is_file() else None),
+        vlm_mode=vlm_mode,
+        vlm_config=vlm_config,
     )
     return {"ok": verify_succeeded(result.response or {}),
             "type": ch.type, "verify": result.response}

@@ -196,6 +196,20 @@ def set_device_recovery(fn) -> None:
     _device_recovery = fn
 
 
+# HTTP/业务 485 时的验证码自动通过钩子（由 CPrice 后端注册）。
+# 钩子拿到当前 Session 与 485 响应体，负责 app_call -> 识题 -> app_verify，
+# 成功后返回 True，Session 会重放原业务请求。
+_captcha_recovery = None
+# 用户要求：每次请求最多自动过码并重试 3 次，防止风控放大。
+CAPTCHA_MAX_ATTEMPTS = 3
+
+
+def set_captcha_recovery(fn) -> None:
+    """Register ``fn(session, body) -> bool`` used on code/HTTP 485."""
+    global _captcha_recovery
+    _captcha_recovery = fn
+
+
 @dataclass
 class Session:
     headers: dict = field(default_factory=dict)
@@ -386,7 +400,9 @@ class Session:
         # 403/429 最常见原因是短时间请求过多。冷却后只重试一次；仍失败则把
         # 明确错误交给上层，避免 100 条任务继续打出几百个必然失败的请求。
         pacer_seconds = 0.0
-        for attempt in range(2):
+        captcha_attempts = 0
+        rate_retry_done = False
+        while True:
             t_wait = time.perf_counter()
             PACER.wait()
             pacer_seconds += time.perf_counter() - t_wait
@@ -413,10 +429,40 @@ class Session:
             check_banned(obj)
             kind_error = failure_kind(status, obj)
 
+            # 485：先自动过验证码再重放业务请求，固定最多 3 次。
+            if kind_error == "captcha_required":
+                fn = _captcha_recovery
+                if not callable(fn):
+                    logger.warning("dewu %s 485 captcha required but no recovery hook", path)
+                    break
+                captcha_attempts += 1
+                if captcha_attempts > CAPTCHA_MAX_ATTEMPTS:
+                    logger.warning(
+                        "dewu %s 485 captcha still required after %d attempts, giving up",
+                        path, CAPTCHA_MAX_ATTEMPTS,
+                    )
+                    break
+                logger.warning(
+                    "dewu %s 485 captcha required -> auto solve attempt %d/%d",
+                    path, captcha_attempts, CAPTCHA_MAX_ATTEMPTS,
+                )
+                try:
+                    solved = bool(fn(self, obj))
+                except Exception:  # noqa: BLE001 - 过码失败不能掩盖 485 本身
+                    logger.exception("dewu %s captcha auto-solve crashed", path)
+                    solved = False
+                if not solved:
+                    logger.warning("dewu %s captcha auto-solve failed (attempt %d)",
+                                   path, captcha_attempts)
+                    break
+                logger.info("dewu %s captcha solved, retrying business request", path)
+                continue
+
             # 403 先尝试换一个新铸造的 SK 再重试；BANNED/401 不重试。
             recover_device = status == 403 and kind_error in ("forbidden", "device_rejected")
             retryable = kind_error == "rate_limited" or recover_device
-            if attempt == 0 and retryable:
+            if not rate_retry_done and retryable:
+                rate_retry_done = True
                 if recover_device:
                     # 重铸失败时也保留原来的“冷却后重试一次”，
                     # 避免误伤纯网络/代理导致的 403。

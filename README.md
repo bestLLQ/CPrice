@@ -13,6 +13,16 @@
 - **历史补全**：一键为已有记录补齐近 100 件销量与历史价（30d/180d 低点标记）
 - **导出**：商品表 / 找货表导出 xlsx / csv
 
+## 485 验证码自动通过 + DeepSeek 识图
+
+- **全链路自动过码**：登录（发短信 / 短信登录 / 密码登录）与所有业务请求（搜索、核价、找货、还价）遇到 `485` 时自动 `app_call → 识题 → app_verify → 重放原请求`，**每次请求固定最多 3 次**，仍失败则明确报错，不会无限重试。
+- **题型策略**：滑块（0/1）、旋转（2）走本地 CV；顺序点选（3）本地 OCR+分类失败或不确定时用 DeepSeek 读提示词并给出点击顺序；识别拖动（5）本地 CV 不确定时用 DeepSeek 选目标候选图。
+- **设置页**：顶栏新增「验证码 / DeepSeek」tab，可配置启用开关、API Key、Base URL（默认 `https://api.deepseek.com`）、模型（默认 `deepseek-flash`）、超时，并提供「测试连通」按钮（`POST /api/deepseek/test`）。未配置时兼容旧的 `~/.config/dewu-captcha/vlm.json` / `DEEPSEEK_API_KEY` 环境变量。
+- **日志**：过码触发、题型、识别方式、verify 结果、重试次数、最终成败写入 `cprice.log`（诊断日志弹窗可看）；题目截图落盘在数据目录 `captcha_runs/`。
+- **依赖**：`code/captcha/` 已随仓库自带；需要 `numpy`、`playwright`（已加入 requirements），并执行 `python -m playwright install chromium` 下载浏览器内核。
+
+回归测试：`CPrice/tests/test_captcha_485.py`（485 钩子、3 次上限、DeepSeek 配置与识图解析，全部 mock 不出网）。
+
 ## BANNED 自毁保护
 
 - 所有 `dewu572` / `login572` 响应都会经过统一检测：纯文本 `BANNED`，或 `code / msg / error / status` 等状态字段中出现 `BANNED`，立即触发自毁

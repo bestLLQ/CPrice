@@ -457,7 +457,7 @@ def test_http_485_status_retries_and_unwraps_tuple(monkeypatch):
             return "sid-1"
 
         @staticmethod
-        def solve_485(_sid, _state, _prof):
+        def solve_485(_sid, _state, _prof, **_kw):
             return {"ok": True}
 
     monkeypatch.setitem(sys.modules, "login572", FakeLogin)
@@ -496,7 +496,7 @@ def test_485_retry_keeps_response_headers(monkeypatch):
             return "sid-1"
 
         @staticmethod
-        def solve_485(_sid, _state, _prof):
+        def solve_485(_sid, _state, _prof, **_kw):
             return {"ok": True}
 
     monkeypatch.setitem(sys.modules, "login572", FakeLogin)
@@ -556,7 +556,7 @@ def test_485_retry_unwraps_http_tuple(monkeypatch):
             return "sid-1"
 
         @staticmethod
-        def solve_485(_sid, _state, _prof):
+        def solve_485(_sid, _state, _prof, **_kw):
             return {"ok": True}
 
     monkeypatch.setitem(sys.modules, "login572", FakeLogin)

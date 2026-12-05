@@ -363,27 +363,43 @@ def logout() -> None:
 
 
 def _handle_485_and_retry(result: Any, state: dict[str, Any], prof: dict[str, Any], retry_fn):
+    """登录路径 485：自动过码后重发，固定最多 3 次。"""
+    import logging
+
     import login572
 
+    from . import captcha_guard
+
+    log = logging.getLogger("cprice.captcha")
     resp = _response_body(result)
-    code = resp.get("code")
-    if str(code) != "485" and _response_status(resp) != 485:
-        return resp
-    sid = login572.extract_sid(resp)
-    if not sid:
-        return resp
-    try:
-        solved = login572.solve_485(sid, state, prof)
-    except Exception as exc:  # missing playwright / optional captcha deps
-        return {
-            "code": 485,
-            "msg": "触发设备验证(485)：自动过验证组件不可用，请重试或改用密码登录"
-                   "（可选安装 playwright 后支持自动过验证）",
-            "captcha": {"ok": False, "error": str(exc)[:300]},
-        }
-    if not solved.get("ok"):
-        return {"code": 485, "msg": "485 验证码自动识别未通过，请重试", "captcha": solved}
-    return _response_body(retry_fn())
+    solved: dict[str, Any] = {}
+    for attempt in range(1, captcha_guard.MAX_ATTEMPTS + 1):
+        code = resp.get("code")
+        if str(code) != "485" and _response_status(resp) != 485:
+            return resp
+        sid = login572.extract_sid(resp)
+        if not sid:
+            return resp
+        log.warning("登录触发 485，自动过码 %d/%d", attempt, captcha_guard.MAX_ATTEMPTS)
+        try:
+            solved = captcha_guard.solve_login_485(sid, state, prof)
+        except Exception as exc:  # missing playwright / optional captcha deps
+            log.warning("登录 485 自动过码组件不可用: %s", exc)
+            return {
+                "code": 485,
+                "msg": "触发设备验证(485)：自动过验证组件不可用，请重试或改用密码登录"
+                       "（可选安装 playwright 后支持自动过验证）",
+                "captcha": {"ok": False, "error": str(exc)[:300]},
+            }
+        if not solved.get("ok"):
+            log.warning("登录 485 第 %d 次识别未通过", attempt)
+            break
+        resp = _response_body(retry_fn())
+    if str(resp.get("code")) == "485" or _response_status(resp) == 485:
+        return {"code": 485,
+                "msg": f"485 验证码自动识别未通过（已尝试 {captcha_guard.MAX_ATTEMPTS} 次上限），请稍后重试",
+                "captcha": solved}
+    return resp
 
 
 def _handle_403_and_retry(result: Any, state: dict[str, Any],
@@ -507,8 +523,12 @@ def _recover_device_sk() -> str:
 def get_session():
     from dewu572 import client as client_mod
 
+    from . import captcha_guard
+
     # 403 时自动为当前设备重铸 SK 并重试一次。
     client_mod.set_device_recovery(_recover_device_sk)
+    # 485 时自动过验证码并重放业务请求（每次请求固定最多 3 次）。
+    client_mod.set_captcha_recovery(captcha_guard.recover_business)
     Session = client_mod.Session
 
     st = auth_status()
@@ -628,7 +648,8 @@ def _raise_if_blocked(resp: Any, action: str) -> None:
     blocked_status = status is not None and (
         status == 0 or 300 <= status < 400 or status >= 500
     )
-    if blocked_status or status in (401, 403, 429) or code_int in (401, 403, 429):
+    if (blocked_status or status in (401, 403, 429, 485)
+            or code_int in (401, 403, 429, 485)):
         raise RuntimeError(_blocked_message(resp, action))
 
 def _unwrap(resp: Any) -> dict[str, Any]:
