@@ -143,7 +143,7 @@
           <a class="btn" :href="exportUrl" target="_blank">导出找货 Excel</a>
         </div>
       </div>
-      <div class="table-wrap">
+      <StickyHScroll>
         <table class="sourcing-table">
           <thead>
             <tr>
@@ -273,7 +273,7 @@
             </tr>
           </tbody>
         </table>
-      </div>
+      </StickyHScroll>
     </section>
 
     <!-- 近100件成交明细弹窗 -->
@@ -308,15 +308,15 @@
             <span class="badge">历史均价 {{ fmtPrice(soldModal.hist_avg) }}</span>
             <span class="badge">近30天最低 {{ fmtPrice(soldModal.low_30d) }}</span>
             <label style="display: inline-flex; align-items: center; gap: 6px; margin-left: auto; font-size: 12px; color: #374151">
-              尺码筛选：
-              <select v-model="soldSizeFilter" style="min-width: 150px">
-                <option value="">全部尺码（{{ soldModal.records.length }}）</option>
-                <option v-for="opt in soldSizeOptions" :key="opt.size" :value="opt.size">
-                  {{ opt.size }}（{{ opt.count }}）
+              规格筛选：
+              <select v-model="soldSizeFilter" style="min-width: 180px">
+                <option value="">全部规格（{{ soldModal.records.length }}）</option>
+                <option v-for="opt in soldSizeOptions" :key="opt.key" :value="opt.key">
+                  {{ opt.label }}（{{ opt.count }}）
                 </option>
               </select>
             </label>
-            <span v-if="soldSizeFilter" class="badge">当前尺码 {{ filteredSoldRecords.length }} 件</span>
+            <span v-if="soldSizeFilter" class="badge">当前规格 {{ filteredSoldRecords.length }} 件</span>
           </div>
 
           <div style="padding: 10px 16px 0">
@@ -370,7 +370,7 @@
                 </tr>
                 <tr v-if="!filteredSoldRecords.length">
                   <td colspan="6" style="text-align: center; color: #9ca3af; padding: 24px">
-                    {{ soldSizeFilter ? '当前尺码暂无成交' : '暂无成交明细' }}
+                    {{ soldSizeFilter ? '当前规格暂无成交' : '暂无成交明细' }}
                   </td>
                 </tr>
               </tbody>
@@ -384,6 +384,7 @@
 
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import StickyHScroll from './StickyHScroll.vue'
 
 const mode = ref('overseas')
 const keyword = ref('')
@@ -423,17 +424,29 @@ const progressPct = computed(() => {
 })
 const exportUrl = computed(() => (task.value?.id ? `/api/sourcing/export?task_id=${task.value.id}` : '/api/sourcing/export'))
 const uniqueSpus = computed(() => new Set(rawItems.value.map((r) => r.spu_id).filter(Boolean)).size)
+function _soldSpecKey(rec) {
+  if (rec.spec_key) return String(rec.spec_key)
+  const label = String(rec.spec || rec.size || '').replace(/\s+/g, ' ').trim() || '未知规格'
+  return `spec:${label}`
+}
+function _soldSpecLabel(rec) {
+  if (rec.spec_label) return String(rec.spec_label)
+  return String(rec.spec || rec.size || '').replace(/\s+/g, ' ').trim() || '未知规格'
+}
 const soldSizeOptions = computed(() => {
-  const counts = new Map()
+  const map = new Map()
   for (const rec of soldModal.value.records) {
-    const size = String(rec.size || '').trim() || '未知尺码'
-    counts.set(size, (counts.get(size) || 0) + 1)
+    const key = _soldSpecKey(rec)
+    const label = _soldSpecLabel(rec)
+    const entry = map.get(key)
+    if (entry) entry.count += 1
+    else map.set(key, { key, label, count: 1 })
   }
-  return Array.from(counts, ([size, count]) => ({ size, count }))
+  return Array.from(map.values())
 })
 const filteredSoldRecords = computed(() => {
   if (!soldSizeFilter.value) return soldModal.value.records
-  return soldModal.value.records.filter((rec) => (String(rec.size || '').trim() || '未知尺码') === soldSizeFilter.value)
+  return soldModal.value.records.filter((rec) => _soldSpecKey(rec) === soldSizeFilter.value)
 })
 const trendMin = computed(() => (soldModal.value.trend.length ? Math.min(...soldModal.value.trend.map((p) => p.price)) : null))
 const trendMax = computed(() => (soldModal.value.trend.length ? Math.max(...soldModal.value.trend.map((p) => p.price)) : null))

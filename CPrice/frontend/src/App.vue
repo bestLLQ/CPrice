@@ -9,6 +9,7 @@
         </div>
       </div>
       <div class="row">
+        <button class="btn mini" title="查看运行日志与 PRF 加速状态" @click="openDiagModal">诊断日志</button>
         <span v-if="auth.logged_in" class="badge">
           已登录：{{ auth.phone || auth.user_id }} (UID: {{ auth.user_id }})
         </span>
@@ -206,7 +207,7 @@
             </div>
           </div>
 
-          <div class="table-wrap">
+          <StickyHScroll>
             <table>
               <thead>
                 <tr>
@@ -269,13 +270,51 @@
                 </tr>
               </tbody>
             </table>
-          </div>
+          </StickyHScroll>
         </section>
       </div>
     </div>
 
     <TrendModal v-if="activeProduct" :product="activeProduct" @close="activeProduct = null" />
     <BuyPriceModal v-if="buyPriceProduct" :product="buyPriceProduct" @close="buyPriceProduct = null" />
+
+    <!-- 诊断日志弹窗 -->
+    <div v-if="diagModal.open" class="modal-mask" @click.self="diagModal.open = false">
+      <div class="modal" style="width: 920px">
+        <div class="modal-head">
+          <div>
+            <div style="font-weight: 600; font-size: 15px">运行诊断与日志</div>
+            <div style="font-size: 12px; color: #6b7280; margin-top: 2px">
+              日志文件：{{ diagModal.logPath || '-' }}
+            </div>
+          </div>
+          <div class="row" style="gap: 6px">
+            <button class="btn mini" :disabled="diagModal.testing" @click="runPrfSelfTest">
+              {{ diagModal.testing ? '测速中...' : '测速 PRF' }}
+            </button>
+            <button class="btn mini" :disabled="diagModal.loading" @click="loadDiagLogs">刷新</button>
+            <button class="btn mini" @click="copyDiagLogs">{{ diagModal.copied ? '已复制' : '复制日志' }}</button>
+            <button class="btn mini" @click="diagModal.open = false">✕</button>
+          </div>
+        </div>
+        <div class="row-wrap" style="padding: 10px 16px; border-bottom: 1px solid #e5e7eb; gap: 8px">
+          <span class="badge" :class="{ off: !diagModal.prf?.healthy || diagModal.prf?.backend === 'python' }">
+            PRF 后端：{{ diagModal.prf?.backend || 'unknown' }}
+            ({{ diagModal.prf?.healthy ? '正常' : '已降级' }})
+          </span>
+          <span v-if="diagModal.prfTest" class="badge" :class="{ off: !diagModal.prfTest.ok || diagModal.prfTest.roundtrip_ms > 500 }">
+            加解密实测：{{ diagModal.prfTest.ok ? `${diagModal.prfTest.roundtrip_ms} ms` : `失败 (${diagModal.prfTest.error})` }}
+          </span>
+        </div>
+        <div class="modal-body" style="padding: 12px 16px">
+          <pre class="log-pre">{{ diagModal.lines.length ? diagModal.lines.join('\n') : '暂无日志输出' }}</pre>
+          <template v-if="diagModal.crashLines.length">
+            <div style="font-size: 12px; font-weight: 600; color: #b91c1c; margin: 12px 0 6px">crash.log（最近记录）</div>
+            <pre class="log-pre">{{ diagModal.crashLines.join('\n') }}</pre>
+          </template>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -284,6 +323,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import TrendModal from './components/TrendModal.vue'
 import BuyPriceModal from './components/BuyPriceModal.vue'
 import SourcingTab from './components/SourcingTab.vue'
+import StickyHScroll from './components/StickyHScroll.vue'
 
 const activeTab = ref('brand')
 
@@ -615,6 +655,67 @@ function exportUrl(fmt) {
   if (task.value?.id) params.set('task_id', task.value.id)
   if (includeCustom.value) params.set('include_custom', 'true')
   return `/api/export?${params.toString()}`
+}
+
+const diagModal = ref({
+  open: false,
+  loading: false,
+  testing: false,
+  copied: false,
+  logPath: '',
+  prf: null,
+  prfTest: null,
+  lines: [],
+  crashLines: [],
+})
+
+async function loadDiagLogs() {
+  diagModal.value.loading = true
+  try {
+    const res = await api('/api/diagnostics/logs?lines=150')
+    if (res.ok) {
+      diagModal.value.logPath = res.log_path || ''
+      diagModal.value.prf = res.prf || null
+      diagModal.value.lines = res.lines || []
+      diagModal.value.crashLines = res.crash_lines || []
+    }
+  } finally {
+    diagModal.value.loading = false
+  }
+}
+
+async function runPrfSelfTest() {
+  diagModal.value.testing = true
+  try {
+    const res = await api('/api/diagnostics/prf')
+    diagModal.value.prfTest = res
+    diagModal.value.prf = { backend: res.backend, healthy: res.healthy }
+  } finally {
+    diagModal.value.testing = false
+  }
+}
+
+async function openDiagModal() {
+  diagModal.value.open = true
+  diagModal.value.copied = false
+  await loadDiagLogs()
+}
+
+async function copyDiagLogs() {
+  const parts = [
+    `PRF: ${JSON.stringify(diagModal.value.prf)}`,
+    diagModal.value.prfTest ? `PRF_TEST: ${JSON.stringify(diagModal.value.prfTest)}` : '',
+    '--- cprice.log ---',
+    ...diagModal.value.lines,
+    ...(diagModal.value.crashLines.length ? ['--- crash.log ---', ...diagModal.value.crashLines] : []),
+  ].filter(Boolean)
+  try {
+    await navigator.clipboard.writeText(parts.join('\n'))
+    diagModal.value.copied = true
+    setTimeout(() => { diagModal.value.copied = false }, 2000)
+  } catch {
+    // Fallback ignored when clipboard API is unavailable
+  }
 }
 
 onMounted(async () => {

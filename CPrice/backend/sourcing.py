@@ -274,6 +274,77 @@ def apply_history_to_row(row: dict[str, Any], hist: dict[str, Any]) -> None:
     row["signals"] = tags
 
 
+def _normalize_spec(spec: Any) -> str:
+    return re.sub(r"\s+", " ", str(spec or "").strip())
+
+
+def _build_sold_history_detail(spu_id: int, data: dict[str, Any] | None) -> dict[str, Any]:
+    """Convert raw ``last_sold_list`` payload into modal-ready detail dict."""
+    raw_data = data if isinstance(data, dict) else {}
+    summary = summarize_sold_history(raw_data)
+
+    raw_rows: list[dict[str, Any]] = []
+    label_skus: dict[str, set[str]] = {}
+    for idx, row in enumerate(raw_data.get("list") or [], 1):
+        if not isinstance(row, dict):
+            continue
+        time_text = str(row.get("formatTime") or "")
+        create_time = str(row.get("createTime") or "")
+        spec = _normalize_spec(row.get("propertiesValues"))
+        sku_id = row.get("skuId")
+        sku_str = str(sku_id).strip() if sku_id not in (None, "", 0, "0") else ""
+        base_label = spec or (f"SKU {sku_str}" if sku_str else "未知规格")
+        if sku_str:
+            label_skus.setdefault(base_label, set()).add(sku_str)
+        raw_rows.append({
+            "idx": idx,
+            "price": dewu_bridge._fen_to_yuan(row.get("price")),
+            "size": parse_sold_size(spec) or spec,
+            "spec": spec,
+            "base_label": base_label,
+            "sku_str": sku_str,
+            "time_text": time_text,
+            "create_time": create_time,
+            "hours": parse_time_ago_hours(time_text) or parse_time_ago_hours(create_time),
+            "order_type": str(row.get("orderSubTypeName") or ""),
+            "user": str(row.get("userName") or ""),
+            "avatar": str(row.get("avatar") or ""),
+            "sku_id": sku_id,
+        })
+
+    records: list[dict[str, Any]] = []
+    for item in raw_rows:
+        base_label = item.pop("base_label")
+        sku_str = item.pop("sku_str")
+        # 蓝色 XL 与 黑色 XL 保持独立；若同文案对应多个不同 skuId，则附带 SKU 后缀区分。
+        if sku_str and len(label_skus.get(base_label, ())) > 1:
+            spec_label = f"{base_label} (SKU {sku_str})"
+            spec_key = f"sku:{sku_str}"
+        else:
+            spec_label = base_label
+            spec_key = f"spec:{base_label}"
+        item["spec_label"] = spec_label
+        item["spec_key"] = spec_key
+        records.append(item)
+
+    trend: list[dict[str, Any]] = []
+    pts = (
+        raw_data.get("priceTrendPointList")
+        or raw_data.get("simplifiedPriceTrendPoints")
+        or raw_data.get("latestTabPointList")
+        or []
+    )
+    for row in pts:
+        if not isinstance(row, dict):
+            continue
+        p = dewu_bridge._fen_to_yuan(row.get("avgPrice") or row.get("price"))
+        if p is None:
+            continue
+        trend.append({"time": row.get("time"), "full_time": row.get("fullTime"), "price": p})
+
+    return {"spu_id": spu_id, **summary, "records": records, "trend": trend[-180:]}
+
+
 def fetch_sold_history_detail(spu_id: int, limit: int = 100, history_day: int = 180) -> dict[str, Any]:
     """Fetch the raw 近N件成交明细 + 价格趋势 for one SPU (for the detail modal)."""
     from dewu572 import api
@@ -287,46 +358,7 @@ def fetch_sold_history_detail(spu_id: int, limit: int = 100, history_day: int = 
     sess = dewu_bridge.get_session()
     resp = dewu_bridge._unwrap(api.last_sold_list(sess, spu_id, limit=limit, history_day=history_day))
     dewu_bridge._raise_if_blocked(resp, f"近{limit}件成交明细(SPU {spu_id})")
-    data = resp.get("data") or {}
-    summary = summarize_sold_history(data)
-
-    records: list[dict[str, Any]] = []
-    for idx, row in enumerate(data.get("list") or [], 1):
-        if not isinstance(row, dict):
-            continue
-        time_text = str(row.get("formatTime") or "")
-        create_time = str(row.get("createTime") or "")
-        spec = str(row.get("propertiesValues") or "").strip()
-        records.append({
-            "idx": idx,
-            "price": dewu_bridge._fen_to_yuan(row.get("price")),
-            "size": parse_sold_size(spec) or spec,
-            "spec": spec,
-            "time_text": time_text,
-            "create_time": create_time,
-            "hours": parse_time_ago_hours(time_text) or parse_time_ago_hours(create_time),
-            "order_type": str(row.get("orderSubTypeName") or ""),
-            "user": str(row.get("userName") or ""),
-            "avatar": str(row.get("avatar") or ""),
-            "sku_id": row.get("skuId"),
-        })
-
-    trend: list[dict[str, Any]] = []
-    pts = (
-        data.get("priceTrendPointList")
-        or data.get("simplifiedPriceTrendPoints")
-        or data.get("latestTabPointList")
-        or []
-    )
-    for row in pts:
-        if not isinstance(row, dict):
-            continue
-        p = dewu_bridge._fen_to_yuan(row.get("avgPrice") or row.get("price"))
-        if p is None:
-            continue
-        trend.append({"time": row.get("time"), "full_time": row.get("fullTime"), "price": p})
-
-    result = {"spu_id": spu_id, **summary, "records": records, "trend": trend[-180:]}
+    result = _build_sold_history_detail(spu_id, resp.get("data") or {})
     _history_cache[key] = (time.time(), result)
     return dict(result)
 
@@ -504,7 +536,10 @@ def analyze_spu_sourcing(
     # 3) Sales velocity (last 100 sold records) & historical high / low / avg / 30d / 180d low
     sold_resp = dewu_bridge._unwrap(api.last_sold_list(sess, spu_id, limit=100, history_day=180))
     dewu_bridge._raise_if_blocked(sold_resp, "近100件成交")
-    hist = summarize_sold_history((sold_resp.get("data") or {}) if isinstance(sold_resp, dict) else {})
+    sold_data = (sold_resp.get("data") or {}) if isinstance(sold_resp, dict) else {}
+    hist = summarize_sold_history(sold_data)
+    # 顺手缓存近100件明细，点「查看」弹窗时 0 请求秒开。
+    _history_cache[(int(spu_id), 100, 180)] = (time.time(), _build_sold_history_detail(spu_id, sold_data))
     sold_count = hist["sold_count"]
     sold_100_hours = hist["sold_100_hours"]
     sold_100_text = hist["sold_100_text"]
@@ -519,6 +554,8 @@ def analyze_spu_sourcing(
     peer_median = sorted(all_normal_prices)[len(all_normal_prices) // 2] if len(all_normal_prices) >= 3 else None
 
     results: list[dict[str, Any]] = []
+    # querySkuPriceList 经常一次返回同 SPU 下多个 SKU，按 skuId 缓存可避免重复请求。
+    bargain_by_sku: dict[int, dict[str, Any]] = {}
     for sku in skus[:max_skus]:
         sid = sku["sku_id"]
         size = sku["size"]
@@ -586,17 +623,27 @@ def analyze_spu_sourcing(
         elif dom_buy_1st is not None and dom_buy_2nd is not None:
             next_price_jump = round(dom_buy_2nd - dom_buy_1st, 2)
 
-        # 5) Bargain querySkuPriceList — 推荐还价 + 预计匹配耗时（所有模式都获取）
+        # 5) Bargain querySkuPriceList — 推荐还价 + 预计匹配耗时（所有模式都获取，同 SPU 缓存复用）
         bargain_info = {"suggest_price": None, "max_buyer_price": None, "min_bid_price": None,
                         "estimate_text": "", "is_24h_match": False, "match_hours": None}
-        try:
-            q_resp = dewu_bridge._unwrap(api.query_sku_price_list(sess, spu_id, sid))
-            q_list = ((q_resp.get("data") or {}).get("skuPriceList") or [])
-            hit = next((x for x in q_list if isinstance(x, dict) and int(x.get("skuId") or 0) == sid), q_list[0] if q_list else None)
-            if isinstance(hit, dict):
-                bargain_info = parse_bargain_estimate(hit)
-        except Exception:
-            pass
+        if sid in bargain_by_sku:
+            bargain_info = dict(bargain_by_sku[sid])
+        else:
+            try:
+                q_resp = dewu_bridge._unwrap(api.query_sku_price_list(sess, spu_id, sid))
+                q_list = ((q_resp.get("data") or {}).get("skuPriceList") or [])
+                for item in q_list:
+                    if isinstance(item, dict) and item.get("skuId"):
+                        try:
+                            bargain_by_sku[int(item["skuId"])] = parse_bargain_estimate(item)
+                        except (TypeError, ValueError):
+                            pass
+                if sid in bargain_by_sku:
+                    bargain_info = dict(bargain_by_sku[sid])
+                elif q_list and isinstance(q_list[0], dict):
+                    bargain_info = parse_bargain_estimate(q_list[0])
+            except Exception:
+                pass
 
         # 6) Calculate spreads, profit rate, and opportunity tags
         best_dom_income = max(

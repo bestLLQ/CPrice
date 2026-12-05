@@ -143,6 +143,35 @@ def api_diagnostics_prf():
     }
 
 
+@app.get("/api/diagnostics/logs")
+def api_diagnostics_logs(lines: int = 150):
+    """返回最近 cprice.log / crash.log 尾部内容与 PRF 状态，便于 Windows 现场排障。"""
+    from .paths import data_dir
+
+    limit = max(20, min(int(lines or 150), 500))
+    log_dir = data_dir() / "logs"
+    cprice_log = log_dir / "cprice.log"
+    crash_log = log_dir / "crash.log"
+
+    def _tail(path: Path, n: int) -> list[str]:
+        if not path.is_file():
+            return []
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            return text.splitlines()[-n:]
+        except Exception:  # noqa: BLE001
+            return []
+
+    return {
+        "ok": True,
+        "log_dir": str(log_dir),
+        "log_path": str(cprice_log),
+        "prf": dewu_bridge.prf_status(),
+        "lines": _tail(cprice_log, limit),
+        "crash_lines": _tail(crash_log, 40),
+    }
+
+
 @app.get("/api/auth/status")
 def api_auth_status():
     return {"ok": True, **dewu_bridge.auth_status()}

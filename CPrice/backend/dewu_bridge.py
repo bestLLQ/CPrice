@@ -729,6 +729,10 @@ def _extract_channels(sess: Any, spu_id: int, gap_seconds: float) -> dict[str, A
     article_num = ""
 
     for bt in (0, 2):
+        # bid_type=0 的返回通常已包含全部 bidChannelList；如果已经拿到 bidType=2
+        # 就不再发第二次请求，每个 SPU 可直接省 1 次上游往返。
+        if bt == 2 and channel_skus.get(2):
+            continue
         try:
             sc = _unwrap(api.sale_center_info(sess, spu_id, bid_type=bt))
             _raise_if_blocked(sc, f"卖家渠道(bidType={bt})")

@@ -805,3 +805,101 @@ def test_auth_status_exposes_masked_device_and_reset_rotates(tmp_path, monkeypat
     assert res["uuid_prefix"] != prof["uuid"][:8]
     state = session_file().read_text(encoding="utf-8")
     assert "login_token" not in state and "x_auth_token" not in state
+
+
+def test_sold_history_detail_keeps_color_specs_and_skus_independent():
+    from backend.sourcing import _build_sold_history_detail
+
+    detail = _build_sold_history_detail(12345, {
+        "list": [
+            {"price": 100000, "propertiesValues": "蓝色 XL", "skuId": 101, "formatTime": "1小时前"},
+            {"price": 110000, "propertiesValues": "黑色 XL", "skuId": 102, "formatTime": "2小时前"},
+            {"price": 120000, "propertiesValues": "蓝色  XL", "skuId": 101, "formatTime": "3小时前"},
+            # Same text label but distinct skuId must still stay separated.
+            {"price": 130000, "propertiesValues": "经典黑 42", "skuId": 201, "formatTime": "4小时前"},
+            {"price": 140000, "propertiesValues": "经典黑 42", "skuId": 202, "formatTime": "5小时前"},
+        ],
+    })
+    recs = detail["records"]
+    assert recs[0]["spec_label"] == "蓝色 XL"
+    assert recs[1]["spec_label"] == "黑色 XL"
+    assert recs[0]["spec_key"] != recs[1]["spec_key"]
+    assert recs[0]["spec_key"] == recs[2]["spec_key"]
+    assert recs[3]["spec_key"] != recs[4]["spec_key"]
+    assert "SKU 201" in recs[3]["spec_label"]
+    assert "SKU 202" in recs[4]["spec_label"]
+
+
+def test_diagnostics_logs_endpoint_returns_tail_and_prf(tmp_path, monkeypatch):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "cprice.log").write_text("line1\nline2\nline3\n", encoding="utf-8")
+    (log_dir / "crash.log").write_text("crash-a\n", encoding="utf-8")
+
+    from fastapi.testclient import TestClient
+    from backend.app import app
+
+    client = TestClient(app)
+    resp = client.get("/api/diagnostics/logs?lines=20")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["lines"] == ["line1", "line2", "line3"]
+    assert body["crash_lines"] == ["crash-a"]
+    assert "backend" in body["prf"]
+
+
+def test_analyze_spu_sourcing_caches_bargain_list_and_history(monkeypatch):
+    from backend import dewu_bridge, sourcing
+    from dewu572 import api
+
+    sourcing._history_cache.clear()
+    calls = {"query_sku_price_list": 0, "last_sold_list": 0}
+
+    monkeypatch.setattr(dewu_bridge, "get_session", lambda: object())
+    monkeypatch.setattr(dewu_bridge, "_extract_channels", lambda sess, spu_id, gap: {
+        "article_number": "ART-1",
+        "sku_table": [
+            {"sku_id": 11, "size": "蓝色 XL", "normal_price": 500.0, "normal_income": 460.0},
+            {"sku_id": 12, "size": "黑色 XL", "normal_price": 520.0, "normal_income": 480.0},
+        ],
+    })
+    monkeypatch.setattr(api, "detail_v5", lambda sess, spu_id: {"body": {"code": 200, "data": {"detail": {"articleNumber": "ART-1"}}}})
+    monkeypatch.setattr(api, "sku_selector", lambda sess, spu_id, scene="BUY": {
+        "body": {"code": 200, "data": {"skuList": [
+            {"skuId": 11, "skuProp": "蓝色 XL"},
+            {"skuId": 12, "skuProp": "黑色 XL"},
+        ]}}
+    })
+
+    def fake_last_sold(sess, spu_id, limit=100, history_day=180):
+        calls["last_sold_list"] += 1
+        return {"body": {"code": 200, "data": {"list": [
+            {"price": 50000, "propertiesValues": "蓝色 XL", "skuId": 11, "formatTime": "1小时前"},
+        ]}}}
+
+    def fake_buy_layer(sess, sid, spu_id, num=5):
+        return {"body": {"code": 200, "data": {"tradeChannelInfoList": []}}}
+
+    def fake_query_price(sess, spu_id, sid):
+        calls["query_sku_price_list"] += 1
+        return {"body": {"code": 200, "data": {"skuPriceList": [
+            {"skuId": 11, "suggestPriceGuideInfoDTO": {"suggestPrice": 40000}},
+            {"skuId": 12, "suggestPriceGuideInfoDTO": {"suggestPrice": 41000}},
+        ]}}}
+
+    monkeypatch.setattr(api, "last_sold_list", fake_last_sold)
+    monkeypatch.setattr(api, "buy_layer_multi", fake_buy_layer)
+    monkeypatch.setattr(api, "query_sku_price_list", fake_query_price)
+
+    rows = sourcing.analyze_spu_sourcing(999, {"title": "Test"}, max_skus=2)
+    assert len(rows) == 2
+    assert rows[0]["bargain_suggest"] == 400.0
+    assert rows[1]["bargain_suggest"] == 410.0
+    # Second SKU reused the cached skuPriceList from the first call.
+    assert calls["query_sku_price_list"] == 1
+    # Clicking "查看近100件" hits _history_cache without calling last_sold_list again.
+    detail = sourcing.fetch_sold_history_detail(999, limit=100, history_day=180)
+    assert len(detail["records"]) == 1
+    assert calls["last_sold_list"] == 1

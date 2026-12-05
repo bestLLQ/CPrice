@@ -319,11 +319,13 @@ class Session:
             # 不弹控制台窗口；PyInstaller windowed 构建下尤其明显。
             run_kwargs["creationflags"] = getattr(
                 subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        t_post = time.perf_counter()
         r = subprocess.run(cmd, input=payload, capture_output=True, **run_kwargs)
-        if timing:
+        t_curl = time.perf_counter() - t_post
+        if timing or t_build >= 0.4 or t_curl >= 2.0:
             logger.info(
                 "dewu timing %s encrypt=%.2fs curl=%.2fs payload=%dB",
-                path, t_build, time.perf_counter() - t_start - t_build, len(payload),
+                path, t_build, t_curl, len(payload),
             )
         raw = r.stdout or b""
         status = 0
@@ -383,8 +385,11 @@ class Session:
         kind_error = ""
         # 403/429 最常见原因是短时间请求过多。冷却后只重试一次；仍失败则把
         # 明确错误交给上层，避免 100 条任务继续打出几百个必然失败的请求。
+        pacer_seconds = 0.0
         for attempt in range(2):
+            t_wait = time.perf_counter()
             PACER.wait()
+            pacer_seconds += time.perf_counter() - t_wait
             status, raw = self.post(path, body, encrypt=encrypt)
             if status == 0:
                 obj, kind = _coerce_body(raw), "transport-error"
@@ -416,14 +421,26 @@ class Session:
                     # 重铸失败时也保留原来的“冷却后重试一次”，
                     # 避免误伤纯网络/代理导致的 403。
                     self._recover_device_sk()
-                PACER.cool_down()
+                cd = PACER.cool_down()
+                logger.warning(
+                    "dewu %s http=%s (%s) -> cooling down %.0fs before retry",
+                    path, status, kind_error, cd,
+                )
                 continue
             break
 
-        if timing:
-            logger.info(
-                "dewu timing %s http=%s decrypt=%.2fs total=%.2fs",
-                path, status, decrypt_seconds, time.perf_counter() - t_call,
+        total_seconds = time.perf_counter() - t_call
+        if timing or decrypt_seconds >= 0.4 or total_seconds >= 2.5:
+            prf_info = ""
+            try:
+                from . import native as _native
+                prf_info = f" prf={_native.PRF_BACKEND}(healthy={getattr(_native.prf, 'healthy', True)})"
+            except Exception:
+                pass
+            log_fn = logger.warning if (decrypt_seconds >= 0.4 or total_seconds >= 2.5) else logger.info
+            log_fn(
+                "dewu timing %s http=%s wait=%.2fs decrypt=%.2fs total=%.2fs%s",
+                path, status, pacer_seconds, decrypt_seconds, total_seconds, prf_info,
             )
         if isinstance(obj, dict):
             if status not in (0, 200):

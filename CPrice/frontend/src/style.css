@@ -407,3 +407,36 @@ th.col-actions {
   line-height: 1.7;
 }
 .device-meta { color: var(--muted); font-size: 11px; margin-top: 2px; }
+
+/* ---- sticky bottom horizontal scrollbar for wide tables ---- */
+.sticky-hscroll-host {
+  position: relative;
+}
+.sticky-xbar {
+  position: sticky;
+  bottom: 0;
+  z-index: 20;
+  overflow-x: auto;
+  overflow-y: hidden;
+  height: 16px;
+  background: rgba(255, 255, 255, 0.94);
+  border-top: 1px solid var(--border);
+  backdrop-filter: blur(4px);
+}
+.sticky-xbar-inner {
+  height: 1px;
+}
+
+.log-pre {
+  margin: 0;
+  padding: 10px 12px;
+  background: #0f172a;
+  color: #e2e8f0;
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.5;
+  max-height: 55vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
