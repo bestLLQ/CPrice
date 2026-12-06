@@ -43,6 +43,10 @@
             <label style="display: block; font-size: 12px; color: #6b7280; margin-bottom: 4px">每款尺码数</label>
             <input v-model.number="maxSkus" type="number" min="1" max="15" />
           </div>
+          <div style="width: 130px" title="每个上游请求之间的间隔。越小越快，但太小容易触发风控(403)。建议 2~3 秒">
+            <label style="display: block; font-size: 12px; color: #6b7280; margin-bottom: 4px">请求间隔(秒)</label>
+            <input v-model.number="reqGap" type="number" step="0.5" min="0.5" max="10" />
+          </div>
         </div>
       </fieldset>
 
@@ -50,6 +54,9 @@
         <button class="btn primary" :disabled="!keyword.trim() || isRunning" @click="startScan">
           {{ isRunning ? '扫描分析中...' : '开始扫描找货' }}
         </button>
+        <span style="font-size: 11px; color: #9ca3af; align-self: center">
+          间隔 {{ reqGap }}s ≈ 每请求 {{ Math.max(1.2, reqGap * 0.5).toFixed(1) }}s · 调小更快但易触发风控
+        </span>
         <button v-if="task && task.status === 'running'" class="btn" @click="pauseScan">暂停</button>
         <button v-if="task && task.status === 'paused'" class="btn accent" @click="resumeScan">继续</button>
         <button v-if="isRunning" class="btn danger" @click="stopScan">停止</button>
@@ -396,6 +403,7 @@ const minPrice = ref(null)
 const maxPrice = ref(null)
 const maxSpus = ref(10)
 const maxSkus = ref(5)
+const reqGap = ref(3)
 
 const task = ref(null)
 const rawItems = ref([])
@@ -528,6 +536,7 @@ async function startScan() {
       max_skus_per_spu: maxSkus.value,
       min_price: minPrice.value === '' ? null : minPrice.value,
       max_price: maxPrice.value === '' ? null : maxPrice.value,
+      request_gap_seconds: Number(reqGap.value) > 0 ? Number(reqGap.value) : null,
     }),
   })
   if (data.ok) {
@@ -661,10 +670,14 @@ function onFocus() {
   if (!isRunning.value && !refreshingHistory.value) loadItems()
 }
 
-onMounted(() => {
+onMounted(async () => {
   loadItems()
   window.addEventListener('keydown', onEsc)
   window.addEventListener('focus', onFocus)
+  try {
+    const res = await api('/api/settings')
+    if (res.ok && res.settings?.request_gap_seconds) reqGap.value = Number(res.settings.request_gap_seconds)
+  } catch { /* 用默认值 */ }
 })
 onUnmounted(() => {
   clearInterval(pollTimer)

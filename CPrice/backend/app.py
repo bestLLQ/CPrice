@@ -68,6 +68,7 @@ class BrandCatReq(BaseModel):
 class TaskStartReq(BaseModel):
     brands: list[str]
     categories: list[dict[str, Any]] = []
+    request_gap_seconds: float | None = None  # 用户在核价页自定的请求间隔；缺省用全局设置
 
 
 class DeepSeekSettings(BaseModel):
@@ -93,6 +94,7 @@ class SourcingStartReq(BaseModel):
     max_skus_per_spu: int = 5
     min_price: float | None = None
     max_price: float | None = None
+    request_gap_seconds: float | None = None  # 用户在扫描页自定的请求间隔；缺省用全局设置
 
 
 @app.on_event("startup")
@@ -427,6 +429,9 @@ def api_task_start(req: TaskStartReq):
     if cleared["deleted_products"] or cleared["deleted_tasks"]:
         logger.info("核价: 开始新任务，已清空旧数据 %s 条商品 / %s 个任务",
                     cleared["deleted_products"], cleared["deleted_tasks"])
+    # 用户自定间隔：写入全局设置，核价 worker / PACER / 后续请求统一生效。
+    if req.request_gap_seconds is not None:
+        db.save_settings({"request_gap_seconds": req.request_gap_seconds})
     task_id = uuid.uuid4().hex[:12]
     task = db.create_task(task_id, brands, req.categories)
     with _LOCK:
@@ -633,7 +638,12 @@ def _check_sourcing_ctrl(task_id: str, sleep_sec: float = 0.0) -> bool:
 
 def _run_sourcing_worker(task_id: str, req: SourcingStartReq) -> None:
     cfg = db.get_settings()
-    gap = float(cfg.get("request_gap_seconds") or 2.0)
+    gap = float(req.request_gap_seconds or cfg.get("request_gap_seconds") or 2.0)
+    gap = max(0.5, gap)
+    # 把本次扫描的间隔同步到全局节流器（PACER），弹窗/刷新等请求同样生效。
+    from dewu572.client import PACER
+    PACER.set_interval(max(1.2, gap * 0.5))
+    logger.info("找货: 任务 %s 请求间隔 %.1fs（节流 %.1fs）", task_id, gap, max(1.2, gap * 0.5))
     custom_keywords = cfg.get("custom_keywords") or []
 
     try:
@@ -705,6 +715,9 @@ def api_sourcing_start(req: SourcingStartReq):
         return JSONResponse({"ok": False, "msg": "请输入搜索关键词或品牌（如：始祖鸟 外套）"}, status_code=400)
     if not dewu_bridge.auth_status()["logged_in"]:
         return JSONResponse({"ok": False, "msg": "请先登录得物账号"}, status_code=401)
+    # 用户自定间隔：写入全局设置，扫描 worker / PACER / 弹窗刷新统一生效。
+    if req.request_gap_seconds is not None:
+        db.save_settings({"request_gap_seconds": req.request_gap_seconds})
     # 每次开始新扫描先清空之前的找货数据，列表只保留本次任务的结果。
     cleared = db.clear_sourcing_data()
     if cleared["deleted_items"] or cleared["deleted_tasks"]:

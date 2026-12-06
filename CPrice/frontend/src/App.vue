@@ -172,6 +172,19 @@
               <button v-if="task && task.status === 'running'" class="btn" @click="pauseTask">暂停</button>
               <button v-if="task && task.status === 'paused'" class="btn accent" @click="resumeTask">继续</button>
               <button v-if="isRunning" class="btn danger" @click="stopTask">停止</button>
+              <label
+                class="row"
+                style="font-size: 12px; color: #6b7280; gap: 4px; white-space: nowrap"
+                title="每个上游请求之间的间隔。越小越快，但太小容易触发风控(403)。建议 2~3 秒"
+              >
+                间隔(秒)
+                <input
+                  v-model.number="settings.request_gap_seconds"
+                  type="number" step="0.5" min="0.5" max="10"
+                  :disabled="isRunning"
+                  style="width: 64px"
+                />
+              </label>
             </div>
             <div class="row">
               <a class="btn" :href="exportUrl('xlsx')" target="_blank">导出 Excel</a>
@@ -606,7 +619,11 @@ async function startTask() {
   const data = await api('/api/tasks/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ brands: brands.value, categories: cats }),
+    body: JSON.stringify({
+      brands: brands.value,
+      categories: cats,
+      request_gap_seconds: Number(settings.value.request_gap_seconds) > 0 ? Number(settings.value.request_gap_seconds) : null,
+    }),
   })
   if (data.ok) {
     // 新任务会清空旧核价数据：本地列表同步重置，只显示本次结果。

@@ -984,6 +984,36 @@ def test_refresh_history_for_rows_per_sku(monkeypatch):
     assert len(calls) == before
 
 
+def test_task_start_accepts_user_request_gap(monkeypatch):
+    """启动请求可带用户自定间隔：写入全局设置并同步 PACER。"""
+    from backend import app as app_module, db
+
+    saved = {}
+    monkeypatch.setattr(db, "save_settings", lambda data: saved.update(data) or data)
+    monkeypatch.setattr(db, "clear_pricing_data", lambda **kw: {"deleted_products": 0, "deleted_tasks": 0})
+    monkeypatch.setattr(db, "clear_sourcing_data", lambda **kw: {"deleted_items": 0, "deleted_tasks": 0})
+    monkeypatch.setattr(db, "create_task", lambda *a, **kw: {"id": "t1"})
+    monkeypatch.setattr(db, "create_sourcing_task", lambda *a, **kw: {"id": "s1"})
+    monkeypatch.setattr(app_module.dewu_bridge, "auth_status", lambda: {"logged_in": True})
+    monkeypatch.setattr(app_module.threading, "Thread", lambda **kw: type("T", (), {"start": lambda self: None})())
+
+    req = app_module.TaskStartReq(brands=["Nike"], request_gap_seconds=2.5)
+    out = app_module.api_task_start(req)
+    assert out["ok"] is True
+    assert saved["request_gap_seconds"] == 2.5
+
+    saved.clear()
+    req2 = app_module.SourcingStartReq(keyword="nike", request_gap_seconds=2.0)
+    out2 = app_module.api_sourcing_start(req2)
+    assert out2["ok"] is True
+    assert saved["request_gap_seconds"] == 2.0
+
+    # 不传间隔时不覆盖全局设置
+    saved.clear()
+    app_module.api_task_start(app_module.TaskStartReq(brands=["Nike"]))
+    assert "request_gap_seconds" not in saved
+
+
 def test_clear_pricing_data_and_keep_current_task(tmp_path, monkeypatch):
     """开始新核价任务清空旧品牌核价数据；keep_task_id 保留当前任务。"""
     from backend import db
