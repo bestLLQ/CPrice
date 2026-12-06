@@ -22,6 +22,10 @@ jobs:
             os: macos-latest
             artifact: CPrice-macos
     runs-on: ${{ matrix.os }}
+    env:
+      # Windows 控制台默认 cp1252：强制 Python 全链路 UTF-8，避免中文输出崩溃。
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
     defaults:
       run:
         working-directory: CPrice
@@ -44,6 +48,10 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "setuptools<80" "backports.tarfile" -r requirements.txt "pyinstaller>=6.10" pytest httpx
+
+      - name: Install Playwright browsers
+        # build.spec 会把浏览器缓存打进安装包（485 自动过码用），必须先下载。
+        run: python -m playwright install chromium
 
       - name: Build frontend
         working-directory: CPrice/frontend

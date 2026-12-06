@@ -4,6 +4,14 @@ import os
 import sys
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
+# Windows CI 的控制台默认 cp1252，print 中文会 UnicodeEncodeError 直接打断打包。
+# 统一把标准输出/错误切到 UTF-8（带 errors=replace 兜底），任何代码页都能打印。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 _root = os.path.abspath(".")
 _code572 = os.path.abspath("../code")
 _skmint = os.path.abspath(os.path.join(_root, "backend", "sk_mint"))
@@ -42,6 +50,7 @@ def _embed_playwright_browsers():
     else:
         cache = Path.home() / ".cache" / "ms-playwright"
     out = []
+    missing = []
     for b in wanted:
         if b["name"] not in ("chromium", "chromium-headless-shell", "ffmpeg"):
             continue
@@ -50,7 +59,14 @@ def _embed_playwright_browsers():
         if src.is_dir():
             out.append((str(src), "playwright_browsers/" + folder))
         else:
-            print(f"[build.spec] WARN: 本机缓存缺少 {folder}，先执行 playwright install chromium")
+            missing.append(folder)
+    if missing:
+        # 之前只是 WARN：打出来的 exe 没有浏览器，485 自动过码必然失败。
+        # 现在直接让打包失败，逼打包机先装好浏览器。
+        raise SystemExit(
+            "[build.spec] ERROR: 本机 Playwright 缓存缺少浏览器: "
+            + ", ".join(missing)
+            + " —— 先执行: python -m playwright install chromium（CI 已自动执行）")
     return out
 
 _pw_browsers = _embed_playwright_browsers()
