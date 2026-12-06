@@ -16,6 +16,125 @@ from .constants import CAPTCHA_PAGE_URL, SLIDE_IMG_W, WEBVIEW_UA
 from .errors import PageBridgeError
 from .models import unwrap_response
 
+import logging
+import subprocess
+import sys
+import threading
+
+logger = logging.getLogger("cprice.captcha")
+
+_BROWSER_LOCK = threading.Lock()
+_BROWSER_READY = False
+
+
+def _default_browsers_dir() -> Path:
+    """Playwright 官方默认浏览器缓存目录（与 `playwright install` 一致）。
+
+    故意不读 PLAYWRIGHT_BROWSERS_PATH：冻结版下该 env 被 PyInstaller hook
+    指到 _MEIPASS 临时目录，读它会把"默认目录"也解析成临时目录。
+    """
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Caches" / "ms-playwright"
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "ms-playwright"
+    return Path.home() / ".cache" / "ms-playwright"
+
+
+def _bundled_browsers_dir() -> Path | None:
+    """安装包内嵌的浏览器目录（build.spec 随包携带 playwright_browsers/）。
+
+    - Windows onefile / 普通 onedir：``_MEIPASS/playwright_browsers``；
+    - macOS .app：浏览器在 ``Contents/Resources/playwright_browsers``
+      （不能进 datas，PyInstaller 重签名会破坏 Chromium 的 Framework 结构，
+      由 build.spec 在 BUNDLE 之后原样拷贝），即 ``_MEIPASS/../Resources``。
+    """
+    base = getattr(sys, "_MEIPASS", None)
+    if not base:
+        return None
+    root = Path(base)
+    for cand in (root / "playwright_browsers",
+                 root.parent / "Resources" / "playwright_browsers"):
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _has_chromium(root: Path) -> bool:
+    try:
+        return root.is_dir() and any(root.glob("chromium*"))
+    except OSError:
+        return False
+
+
+def _driver_cli() -> tuple[str, str, dict]:
+    """打包版/源码版都能拿到 playwright 自带 node + cli.js。"""
+    from playwright._impl._driver import compute_driver_executable, get_driver_env
+
+    exe = compute_driver_executable()
+    env = get_driver_env()
+    if isinstance(exe, (tuple, list)):
+        return str(exe[0]), str(exe[1]), env
+    return str(exe), "", env
+
+
+def _ensure_browser() -> None:
+    """保证 chromium 可用：修正冻结版浏览器路径，缺失时自动下载一次。
+
+    PyInstaller 的 playwright hook 会把 PLAYWRIGHT_BROWSERS_PATH 指到
+    ``_MEIPASS/playwright/driver/package/.local-browsers``（临时解包目录，
+    里面根本没有浏览器）。这里改成系统缓存目录；没有就调 playwright
+    自带 CLI 自动 ``install chromium``，全程写日志。
+    """
+    global _BROWSER_READY
+    if _BROWSER_READY:
+        return
+    with _BROWSER_LOCK:
+        if _BROWSER_READY:
+            return
+        current = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "") or ".")
+        bundled = _bundled_browsers_dir()
+        if bundled is not None and _has_chromium(bundled):
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(bundled)
+            logger.info("playwright 浏览器目录 -> 安装包内嵌 %s", bundled)
+            _BROWSER_READY = True
+            return
+        default = _default_browsers_dir()
+        if _has_chromium(current):
+            _BROWSER_READY = True
+            return
+        if _has_chromium(default):
+            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(default)
+            logger.info("playwright 浏览器目录 -> %s", default)
+            _BROWSER_READY = True
+            return
+        # 两处都没有：用 playwright 自带 node CLI 下载到系统缓存目录。
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(default)
+        logger.warning("未找到 chromium，开始自动下载（playwright install chromium -> %s）", default)
+        try:
+            node, cli, env = _driver_cli()
+        except Exception as exc:
+            raise PageBridgeError(
+                f"playwright 驱动不可用: {exc}；请手动执行 python -m playwright install chromium"
+            ) from exc
+        cmd = [node] + ([cli] if cli else []) + ["install", "chromium"]
+        kwargs = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+        try:
+            r = subprocess.run(cmd, env=env, capture_output=True, timeout=900, **kwargs)
+        except Exception as exc:
+            raise PageBridgeError(
+                f"chromium 自动下载失败: {exc}；请手动执行 python -m playwright install chromium"
+            ) from exc
+        if r.returncode != 0 or not _has_chromium(default):
+            tail = (r.stderr or r.stdout or b"").decode("utf-8", "replace")[-300:]
+            raise PageBridgeError(
+                "chromium 自动下载失败（网络/代理？）：" + tail
+                + "；请手动执行 python -m playwright install chromium")
+        logger.info("chromium 下载完成 -> %s", default)
+        _BROWSER_READY = True
+
 _ENV_SHIM = r"""
 (function(){
   try { Object.defineProperty(navigator, 'webdriver',
@@ -285,6 +404,7 @@ class CaptchaPage:
             from playwright.sync_api import sync_playwright
         except Exception as exc:
             raise PageBridgeError("需要 playwright：python -m playwright install chromium") from exc
+        _ensure_browser()
         self._pw = sync_playwright().start()
         try:
             launch_kwargs = {"headless": self.headless, "args": ["--no-sandbox"]}
