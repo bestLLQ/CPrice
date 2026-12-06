@@ -36,6 +36,31 @@ _HISTORY_CACHE_TTL = 300.0
 _history_cache: dict[tuple[int, int, int, int], tuple[float, dict[str, Any]]] = {}
 
 
+# 货号形如 DD1391-100 / AB1234 / CW2288-111 / 112418806-3 / FZ5602：
+# 单个词、无中文、字母数字(可带-/_/.)、至少含一个数字、长度≥4。
+_ARTICLE_NO_RE = re.compile(r"^(?=.*\d)[A-Za-z0-9][A-Za-z0-9._/-]{3,}$")
+
+
+def looks_like_article_number(text: str) -> bool:
+    """判断用户输入是否是一个货号（单词、无空格/中文、含数字的字母数字串）。"""
+    t = str(text or "").strip()
+    if not t or any(ord(c) > 127 for c in t):
+        return False
+    return bool(_ARTICLE_NO_RE.match(t))
+
+
+def article_number_matches(keyword: str, item: dict[str, Any]) -> bool:
+    """搜索结果的主货号/辅助货号是否精确等于用户输入的货号（忽略大小写）。"""
+    kw = str(keyword or "").strip().upper()
+    if not kw:
+        return False
+    nums = [str(item.get("articleNumber") or "")]
+    extra = item.get("articleNumbers") or []
+    if isinstance(extra, list):
+        nums.extend(str(x) for x in extra)
+    return any(n.strip().upper() == kw for n in nums if n)
+
+
 def detect_overseas_region(channel_name: str, trade_type: Any = None) -> str:
     """Return overseas region tag if channel is overseas/bonded, else ''."""
     text = str(channel_name or "")

@@ -647,34 +647,63 @@ def _run_sourcing_worker(task_id: str, req: SourcingStartReq) -> None:
     custom_keywords = cfg.get("custom_keywords") or []
 
     try:
+        kw = req.keyword.strip()
+        article_mode = sourcing.looks_like_article_number(kw)
         candidates: list[dict[str, Any]] = []
-        pages = max(1, (req.max_spus + 19) // 20)
-        for page in range(pages):
-            if _check_sourcing_ctrl(task_id):
+        seen_spus: set[int] = set()
+        if article_mode:
+            # 货号精确模式：只要主/辅货号精确等于输入的那款（可能多个配色 SPU），
+            # 不受「扫描款数」限制，也不做定制/价格过滤；最多翻 5 页找匹配。
+            logger.info("找货: 识别为货号「%s」，只精确匹配该货号，忽略款数限制", kw)
+            for page in range(5):
+                if _check_sourcing_ctrl(task_id):
+                    return
+                items = dewu_bridge.search_brand_page(kw, None, page=page, limit=20)
+                if not items:
+                    break
+                for it in items:
+                    spu_id = int(it.get("spuId") or it.get("spu_id") or 0)
+                    if not spu_id or spu_id in seen_spus:
+                        continue
+                    if sourcing.article_number_matches(kw, it):
+                        seen_spus.add(spu_id)
+                        candidates.append(it)
+                if candidates:
+                    break  # 精确命中即停，不再往后翻页混入相似款
+            if not candidates:
+                db.update_sourcing_task(
+                    task_id, status="failed", total_spus=0,
+                    error_msg=f"未找到货号「{kw}」精确匹配的商品（货号模式只取该货号，不返回相似款）")
                 return
-            items = dewu_bridge.search_brand_page(req.keyword.strip(), None, page=page, limit=20)
-            if not items:
-                break
-            for it in items:
-                spu_id = int(it.get("spuId") or it.get("spu_id") or 0)
-                if not spu_id:
-                    continue
-                is_cust, _ = dewu_bridge.is_custom_product(it, custom_keywords)
-                if is_cust:
-                    continue
-                p_yuan = dewu_bridge._fen_to_yuan(it.get("minSalePrice") or it.get("price"))
-                if req.min_price is not None and p_yuan is not None and p_yuan < req.min_price:
-                    continue
-                if req.max_price is not None and p_yuan is not None and p_yuan > req.max_price:
-                    continue
-                candidates.append(it)
+            logger.info("找货: 货号「%s」精确命中 %s 个 SPU", kw, len(candidates))
+        else:
+            pages = max(1, (req.max_spus + 19) // 20)
+            for page in range(pages):
+                if _check_sourcing_ctrl(task_id):
+                    return
+                items = dewu_bridge.search_brand_page(kw, None, page=page, limit=20)
+                if not items:
+                    break
+                for it in items:
+                    spu_id = int(it.get("spuId") or it.get("spu_id") or 0)
+                    if not spu_id:
+                        continue
+                    is_cust, _ = dewu_bridge.is_custom_product(it, custom_keywords)
+                    if is_cust:
+                        continue
+                    p_yuan = dewu_bridge._fen_to_yuan(it.get("minSalePrice") or it.get("price"))
+                    if req.min_price is not None and p_yuan is not None and p_yuan < req.min_price:
+                        continue
+                    if req.max_price is not None and p_yuan is not None and p_yuan > req.max_price:
+                        continue
+                    candidates.append(it)
+                    if len(candidates) >= req.max_spus:
+                        break
                 if len(candidates) >= req.max_spus:
                     break
-            if len(candidates) >= req.max_spus:
-                break
-            # PACER 已统一节流，翻页间不再额外 sleep。
-            if _check_sourcing_ctrl(task_id):
-                return
+                # PACER 已统一节流，翻页间不再额外 sleep。
+                if _check_sourcing_ctrl(task_id):
+                    return
 
         db.update_sourcing_task(task_id, total_spus=len(candidates))
         done_spus = 0

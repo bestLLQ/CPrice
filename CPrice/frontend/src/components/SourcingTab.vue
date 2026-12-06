@@ -25,7 +25,10 @@
             <label style="display: block; font-size: 12px; color: #6b7280; margin-bottom: 4px">
               全站搜索关键词 / 品牌 / 货号
             </label>
-            <input v-model="keyword" type="text" placeholder="如：始祖鸟 外套 / Canada Goose / Stone Island" @keyup.enter="startScan" />
+            <input v-model="keyword" type="text" placeholder="如：始祖鸟 外套 / DD1391-100（货号只取该款）" @keyup.enter="startScan" />
+            <div v-if="isArticleNo" style="font-size: 11px; color: #0f766e; margin-top: 3px">
+              货号模式：只精确匹配「{{ keyword.trim() }}」这一款，不受扫描款数限制
+            </div>
           </div>
           <div style="width: 110px">
             <label style="display: block; font-size: 12px; color: #6b7280; margin-bottom: 4px">最低价(元)</label>
@@ -35,9 +38,9 @@
             <label style="display: block; font-size: 12px; color: #6b7280; margin-bottom: 4px">最高价(元)</label>
             <input v-model.number="maxPrice" type="number" placeholder="不限" />
           </div>
-          <div style="width: 95px">
+          <div style="width: 95px" :title="isArticleNo ? '货号模式下忽略此限制' : ''">
             <label style="display: block; font-size: 12px; color: #6b7280; margin-bottom: 4px">扫描款数</label>
-            <input v-model.number="maxSpus" type="number" min="1" max="60" />
+            <input v-model.number="maxSpus" type="number" min="1" max="60" :disabled="isArticleNo" :style="isArticleNo ? 'opacity: 0.45' : ''" />
           </div>
           <div style="width: 95px">
             <label style="display: block; font-size: 12px; color: #6b7280; margin-bottom: 4px">每款尺码数</label>
@@ -399,6 +402,8 @@ import StickyHScroll from './StickyHScroll.vue'
 
 const mode = ref('overseas')
 const keyword = ref('')
+// 与后端 looks_like_article_number 同规则：单词、无中文、含数字的字母数字串(≥4位)。
+const isArticleNo = computed(() => /^(?=.*\d)[A-Za-z0-9][A-Za-z0-9._/-]{3,}$/.test(keyword.value.trim()))
 const minPrice = ref(null)
 const maxPrice = ref(null)
 const maxSpus = ref(10)

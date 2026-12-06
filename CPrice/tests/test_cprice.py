@@ -1259,3 +1259,62 @@ def test_analyze_spu_sourcing_jump_within_same_region_channel(monkeypatch):
     assert r["eu_buy_price"] == 300.0
     assert r["overseas_region_label"] == "欧洲"
     assert r["next_price_jump"] == 600.0
+
+
+def test_looks_like_article_number():
+    from backend.sourcing import article_number_matches, looks_like_article_number
+
+    assert looks_like_article_number("DD1391-100")
+    assert looks_like_article_number("ab1234")
+    assert looks_like_article_number("112418806-3")
+    assert looks_like_article_number("FZ5602")
+    assert not looks_like_article_number("始祖鸟 外套")
+    assert not looks_like_article_number("Canada Goose")
+    assert not looks_like_article_number("Nike")          # 纯字母品牌不算货号
+    assert not looks_like_article_number("42")            # 太短（尺码）不算
+    assert not looks_like_article_number("DD1391-100 黑")  # 带空格不算
+
+    item = {"articleNumber": "dd1391-100", "articleNumbers": ["CW2288-111"]}
+    assert article_number_matches("DD1391-100", item)      # 主货号忽略大小写
+    assert article_number_matches("cw2288-111", item)      # 辅助货号也算
+    assert not article_number_matches("DD1391-101", item)  # 不精确匹配不要
+
+
+def test_sourcing_worker_article_mode_ignores_max_spus(monkeypatch):
+    """货号输入：只取精确匹配款、忽略 max_spus/价格/定制过滤；未命中则任务失败提示。"""
+    import threading
+    from backend import app as app_module, db, dewu_bridge, sourcing
+
+    calls = []
+    monkeypatch.setattr(db, "get_settings", lambda: {})
+    monkeypatch.setattr(db, "update_sourcing_task", lambda tid, **kw: calls.append(kw))
+    monkeypatch.setattr(db, "upsert_sourcing_item", lambda tid, row: None)
+    monkeypatch.setattr(app_module, "_check_sourcing_ctrl", lambda tid, sleep_sec=0.0: False)
+    monkeypatch.setattr(app_module, "_LOCK", threading.Lock())
+
+    page0 = [
+        {"spuId": 1, "articleNumber": "DD1391-999", "title": "相似款"},
+        {"spuId": 2, "articleNumber": "DD1391-100", "title": "目标款", "minSalePrice": 100},
+        {"spuId": 3, "articleNumber": "dd1391-100", "title": "目标款另一配色", "minSalePrice": 99999},
+    ]
+    monkeypatch.setattr(dewu_bridge, "search_brand_page", lambda kw, cat, page=0, limit=20: page0 if page == 0 else [])
+    analyzed = []
+    monkeypatch.setattr(sourcing, "analyze_spu_sourcing",
+                        lambda spu_id, it, **kw: analyzed.append(spu_id) or [])
+
+    req = app_module.SourcingStartReq(keyword="DD1391-100", mode="overseas",
+                                      max_spus=1, min_price=1000, max_price=2000)
+    app_module._run_sourcing_worker("t_article", req)
+    # 两个精确命中 SPU 都分析（无视 max_spus=1 与价格区间），相似款 1 被排除。
+    assert analyzed == [2, 3]
+    assert any(c.get("status") == "done" for c in calls)
+
+    # 未命中：任务失败并给出提示，不分析任何相似款。
+    calls.clear(); analyzed.clear()
+    monkeypatch.setattr(dewu_bridge, "search_brand_page", lambda kw, cat, page=0, limit=20: [
+        {"spuId": 9, "articleNumber": "OTHER-1", "title": "别的款"},
+    ])
+    app_module._run_sourcing_worker("t_article2", req)
+    assert analyzed == []
+    fail = next(c for c in calls if c.get("status") == "failed")
+    assert "DD1391-100" in fail["error_msg"]
