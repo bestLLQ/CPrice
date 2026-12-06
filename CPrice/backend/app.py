@@ -804,6 +804,13 @@ def api_sourcing_items(task_id: str | None = None):
             if "dom_lightning_buy_price" not in row:
                 row["dom_lightning_buy_price"] = row.get("dom_lightning_price")
             row.update(sourcing.compute_profit_blocks(row))
+        # 旧口径把「预计24小时/预计1天」也算 24h：读取时按严格口径重判，
+        # 只认官方文案明确写「24小时内匹配成功」，其余原样展示。
+        if row.get("is_24h_match"):
+            strict = "24小时内匹配成功" in str(row.get("bargain_estimate") or "")
+            if not strict:
+                row["is_24h_match"] = False
+                row["signals"] = [t for t in (row.get("signals") or []) if t != "24h内匹配成功"]
     return {"ok": True, "items": items, "total": len(items)}
 
 

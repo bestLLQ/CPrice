@@ -169,12 +169,12 @@
                 <div>推荐还价 & 快速匹配</div>
                 <select
                   v-model="fMatchWindow"
-                  title="按预计匹配时长筛选；「24小时内匹配成功」= 官方文案明确24小时内（含预计1天）匹配成功"
+                  title="严格口径：只筛官方文案明确写「24小时内匹配成功」的行；「预计24小时/预计1天」等预估文案不算"
                   :style="'margin-top: 4px; font-size: 11px; font-weight: normal; padding: 2px 4px; max-width: 130px;' + (fMatchWindow !== 'all' ? 'border-color: #15803d; color: #15803d; font-weight: 600;' : '')"
                 >
                   <option value="all">匹配时长：全部</option>
                   <option value="le24">✅ 24小时内匹配成功</option>
-                  <option value="gt24">超过24小时</option>
+                  <option value="gt24">其他预估文案(非24小时内)</option>
                   <option value="unknown">无匹配信息</option>
                 </select>
               </th>
@@ -256,13 +256,11 @@
                 <div v-if="r.is_24h_match">
                   <span class="badge" style="background: #dcfce7; color: #15803d" :title="r.bargain_estimate || ''">✅ 24小时内匹配成功</span>
                 </div>
-                <div v-else-if="r.match_hours !== null && r.match_hours !== undefined">
-                  <span class="badge off" :title="r.bargain_estimate || ''">
-                    预计 {{ r.match_hours }} 小时匹配
-                  </span>
-                </div>
                 <div v-else-if="r.bargain_estimate">
                   <span class="badge off">{{ r.bargain_estimate }}</span>
+                </div>
+                <div v-else-if="r.match_hours !== null && r.match_hours !== undefined">
+                  <span class="badge off">预计 {{ r.match_hours }} 小时匹配</span>
                 </div>
                 <div v-if="!r.bargain_suggest" style="color: #9ca3af">-</div>
               </td>
@@ -509,7 +507,7 @@ const filteredItems = computed(() => {
     if (f180dLow.value && !r.is_180d_low) return false
     if (f24hMatch.value && !r.is_24h_match) return false
     if (fMatchWindow.value === 'le24' && !r.is_24h_match) return false
-    if (fMatchWindow.value === 'gt24' && !(r.match_hours !== null && r.match_hours !== undefined && r.match_hours > 24)) return false
+    if (fMatchWindow.value === 'gt24' && !(!r.is_24h_match && (r.bargain_estimate || (r.match_hours !== null && r.match_hours !== undefined)))) return false
     if (fMatchWindow.value === 'unknown' && !(r.match_hours === null || r.match_hours === undefined)) return false
     if (fLowStock.value) {
       const ds = r.domestic_stock

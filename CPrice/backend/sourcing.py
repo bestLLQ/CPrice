@@ -255,10 +255,11 @@ def parse_bargain_estimate(sku_price_item: dict[str, Any]) -> dict[str, Any]:
         if tiers and isinstance(tiers[0], dict):
             suggest_yuan = dewu_bridge._fen_to_yuan(tiers[0].get("price"))
 
-    # 文案可能是 "24小时内匹配成功"、"支付保证金后预计24小时匹配成功"、
-    # "预计1天匹配成功" 等。统一解析成小时，不能只匹配紧接着的"小时内"。
+    # match_hours 仅用于展示/参考：把 "预计24小时/预计1天/预计5天" 等解析成小时。
     match_hours = _parse_match_hours(text)
-    is_24h = bool(match_hours is not None and match_hours <= 24)
+    # is_24h_match 严格判定：官方文案必须明确写「24小时内匹配成功」。
+    # 「预计24小时匹配成功」「预计1天匹配成功」等预估文案一律不算，原样展示。
+    is_24h = "24小时内匹配成功" in text
 
     return {
         "suggest_price": suggest_yuan,

@@ -612,16 +612,17 @@ def test_sourcing_parsers():
     assert est["is_24h_match"] is True
     assert est["match_hours"] == 24
 
-    # Regression: "预计24小时匹配成功" does not contain the contiguous
-    # "小时内匹配" used by the old regex, but is still a 24h match.
+    # is_24h_match 严格判定：只有明确「24小时内匹配成功」才算；
+    # 「预计24小时/预计1天」等预估文案不算（match_hours 仍解析用于展示）。
     cases = [
-        ("支付保证金后预计24小时匹配成功", 24),
-        ("推荐出价¥3069，24小时匹配成功", 24),
-        ("预计1天匹配成功", 24),
-        ("预计5天匹配成功", 120),
-        ("预计22天匹配成功", 528),
+        ("支付保证金后预计24小时匹配成功", 24, False),
+        ("推荐出价¥3069，24小时匹配成功", 24, False),
+        ("预计1天匹配成功", 24, False),
+        ("预计5天匹配成功", 120, False),
+        ("预计22天匹配成功", 528, False),
+        ("推荐出价¥3069，24小时内匹配成功", 24, True),
     ]
-    for text, expected_hours in cases:
+    for text, expected_hours, expected_24h in cases:
         item = parse_bargain_estimate({
             "suggestPriceGuideInfoDTO": {
                 "suggestPrice": 306900,
@@ -631,7 +632,7 @@ def test_sourcing_parsers():
             },
         })
         assert item["match_hours"] == expected_hours, text
-        assert item["is_24h_match"] is (expected_hours <= 24), text
+        assert item["is_24h_match"] is expected_24h, text
 
 
 def test_last_sold_list_cursor_must_be_empty_string():
@@ -1330,10 +1331,11 @@ def test_parse_bargain_estimate_24h_wording_variants():
             "specialPriceDescribes": [{"guideType": 2, "specialPriceDescribe": text}],
         }}
 
+    # 严格口径：只有官方明确「24小时内匹配成功」才算，预估文案一律不算。
     assert parse_bargain_estimate(item("推荐出价¥3000，24小时内匹配成功"))["is_24h_match"]
-    assert parse_bargain_estimate(item("支付保证金后预计24小时匹配成功"))["is_24h_match"]
-    assert parse_bargain_estimate(item("预计1天匹配成功"))["is_24h_match"]
-    assert parse_bargain_estimate(item("预计12小时内匹配成功"))["is_24h_match"]
+    assert not parse_bargain_estimate(item("支付保证金后预计24小时匹配成功"))["is_24h_match"]
+    assert not parse_bargain_estimate(item("预计1天匹配成功"))["is_24h_match"]
+    assert not parse_bargain_estimate(item("预计12小时内匹配成功"))["is_24h_match"]
     assert not parse_bargain_estimate(item("预计48小时匹配成功"))["is_24h_match"]
     assert not parse_bargain_estimate(item("预计5天内匹配成功"))["is_24h_match"]
     assert not parse_bargain_estimate(item(""))["is_24h_match"]
@@ -1374,3 +1376,23 @@ def test_bargain_backfill_refetches_rows_missing_match_info(monkeypatch):
     assert calls == [(1, 11)]
     assert rows[0]["is_24h_match"] is True
     assert rows[0]["match_hours"] == 24
+
+
+def test_sourcing_items_reclassifies_legacy_loose_24h_rows(monkeypatch):
+    """旧数据宽松口径把「预计24小时」标成 is_24h_match：读取时严格重判为 False。"""
+    from backend import app as app_module, db
+
+    monkeypatch.setattr(db, "query_sourcing_items", lambda **kw: [
+        {"spu_id": 1, "sku_id": 11, "is_24h_match": True,
+         "bargain_estimate": "支付保证金后预计24小时匹配成功", "match_hours": 24,
+         "signals": ["24h内匹配成功", "近30天最低"], "eu_spread": 1.0, "overseas_region_label": "欧洲"},
+        {"spu_id": 2, "sku_id": 22, "is_24h_match": True,
+         "bargain_estimate": "推荐出价¥3069，24小时内匹配成功", "match_hours": 24,
+         "signals": ["24h内匹配成功"], "eu_spread": 1.0, "overseas_region_label": "欧洲"},
+    ])
+    rows = app_module.api_sourcing_items()["items"]
+    assert rows[0]["is_24h_match"] is False
+    assert rows[0]["signals"] == ["近30天最低"]
+    assert rows[0]["bargain_estimate"] == "支付保证金后预计24小时匹配成功"  # 文案原样保留
+    assert rows[1]["is_24h_match"] is True
+    assert "24h内匹配成功" in rows[1]["signals"]
