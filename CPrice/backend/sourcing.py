@@ -489,7 +489,11 @@ def refresh_history_for_rows(rows: list[dict[str, Any]], gap_seconds: float = 1.
     for row in rows:
         spu_id = int(row.get("spu_id") or 0)
         sid = int(row.get("sku_id") or 0)
-        if not spu_id or not sid or row.get("bargain_suggest") is not None:
+        # bargain_suggest 已有但缺匹配时长（老版本只存了价格）也要补拉，
+        # 否则「24小时内匹配成功」筛选会漏掉这些行。
+        has_bargain = row.get("bargain_suggest") is not None
+        has_match_info = row.get("match_hours") is not None or row.get("is_24h_match")
+        if not spu_id or not sid or (has_bargain and has_match_info):
             continue
         key = (spu_id, sid)
         if key not in bargain_cache:

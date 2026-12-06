@@ -1318,3 +1318,59 @@ def test_sourcing_worker_article_mode_ignores_max_spus(monkeypatch):
     assert analyzed == []
     fail = next(c for c in calls if c.get("status") == "failed")
     assert "DD1391-100" in fail["error_msg"]
+
+
+def test_parse_bargain_estimate_24h_wording_variants():
+    """「24小时内匹配成功」判定的各种官方文案：≤24小时/1天算，>24不算。"""
+    from backend.sourcing import parse_bargain_estimate
+
+    def item(text):
+        return {"suggestPriceGuideInfoDTO": {
+            "suggestPrice": 300000,
+            "specialPriceDescribes": [{"guideType": 2, "specialPriceDescribe": text}],
+        }}
+
+    assert parse_bargain_estimate(item("推荐出价¥3000，24小时内匹配成功"))["is_24h_match"]
+    assert parse_bargain_estimate(item("支付保证金后预计24小时匹配成功"))["is_24h_match"]
+    assert parse_bargain_estimate(item("预计1天匹配成功"))["is_24h_match"]
+    assert parse_bargain_estimate(item("预计12小时内匹配成功"))["is_24h_match"]
+    assert not parse_bargain_estimate(item("预计48小时匹配成功"))["is_24h_match"]
+    assert not parse_bargain_estimate(item("预计5天内匹配成功"))["is_24h_match"]
+    assert not parse_bargain_estimate(item(""))["is_24h_match"]
+
+
+def test_bargain_backfill_refetches_rows_missing_match_info(monkeypatch):
+    """老行有 bargain_suggest 但没有 match_hours/is_24h_match → 补拉一次并回填。"""
+    from backend import dewu_bridge, sourcing
+    from dewu572 import api
+
+    sourcing._history_cache.clear()
+    monkeypatch.setattr(dewu_bridge, "get_session", lambda: object())
+    monkeypatch.setattr(dewu_bridge, "_unwrap", lambda resp: resp)
+    monkeypatch.setattr(dewu_bridge, "_raise_if_blocked", lambda resp, scope: None)
+    # 历史刷新部分直接跳过：last_sold_list 返回空。
+    monkeypatch.setattr(api, "last_sold_list", lambda sess, spu_id, limit=100, history_day=180, sku_id=0, **kw: {
+        "code": 200, "data": {"list": []}})
+    monkeypatch.setattr(api, "detail_v5", lambda sess, spu_id: {"code": 200, "data": {"detail": {}}})
+    calls = []
+
+    def fake_q(sess, spu_id, sid):
+        calls.append((spu_id, sid))
+        return {"code": 200, "data": {"skuPriceList": [{
+            "skuId": sid,
+            "suggestPriceGuideInfoDTO": {
+                "suggestPrice": 300000,
+                "specialPriceDescribes": [{"guideType": 2, "specialPriceDescribe": "24小时内匹配成功"}],
+            },
+        }]}}
+
+    monkeypatch.setattr(api, "query_sku_price_list", fake_q)
+    rows = [
+        {"spu_id": 1, "sku_id": 11, "article_numbers": [], "bargain_suggest": 2900.0},  # 缺匹配信息 → 补拉
+        {"spu_id": 1, "sku_id": 12, "article_numbers": [], "bargain_suggest": 2800.0,
+         "match_hours": 48, "is_24h_match": False},  # 已有 → 不重复拉
+    ]
+    sourcing.refresh_history_for_rows(rows)
+    assert calls == [(1, 11)]
+    assert rows[0]["is_24h_match"] is True
+    assert rows[0]["match_hours"] == 24

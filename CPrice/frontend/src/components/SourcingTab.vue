@@ -165,7 +165,19 @@
               <th class="col-overseas">海外渠道 & 1/2/3名排位</th>
               <th class="col-domestic">国内普通 / 闪电 / 立即变现</th>
               <th class="col-ranks">国内1/2/3名 & 库存</th>
-              <th class="col-bargain">推荐还价 & 快速匹配</th>
+              <th class="col-bargain">
+                <div>推荐还价 & 快速匹配</div>
+                <select
+                  v-model="fMatchWindow"
+                  title="按预计匹配时长筛选；「24小时内匹配成功」= 官方文案明确24小时内（含预计1天）匹配成功"
+                  :style="'margin-top: 4px; font-size: 11px; font-weight: normal; padding: 2px 4px; max-width: 130px;' + (fMatchWindow !== 'all' ? 'border-color: #15803d; color: #15803d; font-weight: 600;' : '')"
+                >
+                  <option value="all">匹配时长：全部</option>
+                  <option value="le24">✅ 24小时内匹配成功</option>
+                  <option value="gt24">超过24小时</option>
+                  <option value="unknown">无匹配信息</option>
+                </select>
+              </th>
               <th class="col-spread" title="卖出基准统一为闪电到手价，购买价与到手价的价差越高越好">价差 / 利润率（vs闪电到手）/ 售完涨</th>
               <th class="col-sales">100件销量 & 历史高低</th>
               <th class="col-actions">操作</th>
@@ -241,15 +253,16 @@
                 <div v-if="r.bargain_suggest && r.dom_buy_1st" style="color: #0f766e">
                   较第1件省 ¥{{ (r.dom_buy_1st - r.bargain_suggest).toFixed(0) }}
                 </div>
-                <div v-if="r.bargain_estimate">
-                  <span class="badge" :class="{ off: r.match_hours !== null && r.match_hours > 24 }">
-                    {{ r.bargain_estimate }}
-                  </span>
+                <div v-if="r.is_24h_match">
+                  <span class="badge" style="background: #dcfce7; color: #15803d" :title="r.bargain_estimate || ''">✅ 24小时内匹配成功</span>
                 </div>
                 <div v-else-if="r.match_hours !== null && r.match_hours !== undefined">
-                  <span class="badge" :class="{ off: r.match_hours > 24 }">
+                  <span class="badge off" :title="r.bargain_estimate || ''">
                     预计 {{ r.match_hours }} 小时匹配
                   </span>
+                </div>
+                <div v-else-if="r.bargain_estimate">
+                  <span class="badge off">{{ r.bargain_estimate }}</span>
                 </div>
                 <div v-if="!r.bargain_suggest" style="color: #9ca3af">-</div>
               </td>
@@ -423,6 +436,8 @@ const fRegions = ref([])
 const f30dLow = ref(false)
 const f180dLow = ref(false)
 const f24hMatch = ref(false)
+// 「推荐还价 & 快速匹配」列内筛选：all / le24(24小时内匹配成功) / gt24 / unknown
+const fMatchWindow = ref('all')
 const fLowStock = ref(false)
 const fLightningGap = ref(false)
 const fSizeDip = ref(false)
@@ -471,6 +486,7 @@ function resetFilters() {
   f30dLow.value = false
   f180dLow.value = false
   f24hMatch.value = false
+  fMatchWindow.value = 'all'
   fLowStock.value = false
   fLightningGap.value = false
   fSizeDip.value = false
@@ -492,6 +508,9 @@ const filteredItems = computed(() => {
     if (f30dLow.value && !r.is_30d_low) return false
     if (f180dLow.value && !r.is_180d_low) return false
     if (f24hMatch.value && !r.is_24h_match) return false
+    if (fMatchWindow.value === 'le24' && !r.is_24h_match) return false
+    if (fMatchWindow.value === 'gt24' && !(r.match_hours !== null && r.match_hours !== undefined && r.match_hours > 24)) return false
+    if (fMatchWindow.value === 'unknown' && !(r.match_hours === null || r.match_hours === undefined)) return false
     if (fLowStock.value) {
       const ds = r.domestic_stock
       const os = r.overseas_stock
