@@ -686,6 +686,11 @@ def api_sourcing_start(req: SourcingStartReq):
         return JSONResponse({"ok": False, "msg": "请输入搜索关键词或品牌（如：始祖鸟 外套）"}, status_code=400)
     if not dewu_bridge.auth_status()["logged_in"]:
         return JSONResponse({"ok": False, "msg": "请先登录得物账号"}, status_code=401)
+    # 每次开始新扫描先清空之前的找货数据，列表只保留本次任务的结果。
+    cleared = db.clear_sourcing_data()
+    if cleared["deleted_items"] or cleared["deleted_tasks"]:
+        logger.info("找货: 开始新扫描，已清空旧数据 %s 条明细 / %s 个任务",
+                    cleared["deleted_items"], cleared["deleted_tasks"])
     task_id = "src_" + uuid.uuid4().hex[:10]
     task = db.create_sourcing_task(task_id, req.mode, kw, total_spus=req.max_spus)
     with _LOCK:
@@ -739,6 +744,17 @@ def api_sourcing_items(task_id: str | None = None):
                 row["dom_lightning_buy_price"] = row.get("dom_lightning_price")
             row.update(sourcing.compute_profit_blocks(row))
     return {"ok": True, "items": items, "total": len(items)}
+
+
+@app.post("/api/sourcing/clear")
+def api_sourcing_clear():
+    """手动清空全部找货历史（明细 + 任务）。运行中的任务先停止。"""
+    for tid, ctrl in list(_TASK_CONTROLS.items()):
+        ctrl["stop"] = True
+    cleared = db.clear_sourcing_data()
+    logger.info("找货: 手动清空历史数据 %s 条明细 / %s 个任务",
+                cleared["deleted_items"], cleared["deleted_tasks"])
+    return {"ok": True, **cleared}
 
 
 @app.get("/api/sourcing/sold-history")

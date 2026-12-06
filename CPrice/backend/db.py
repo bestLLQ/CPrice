@@ -342,6 +342,24 @@ def upsert_sourcing_item(task_id: str, item: dict[str, Any]) -> None:
         )
 
 
+def clear_sourcing_data(keep_task_id: str | None = None) -> dict[str, int]:
+    """清空找货历史数据（明细 + 任务记录）。
+
+    keep_task_id 不为空时保留该任务及其明细（用于"开始新扫描时清掉旧数据"）。
+    """
+    init_db()
+    with _connect() as conn:
+        if keep_task_id:
+            n_items = conn.execute(
+                "DELETE FROM sourcing_items WHERE task_id != ?", (keep_task_id,)).rowcount
+            n_tasks = conn.execute(
+                "DELETE FROM sourcing_tasks WHERE id != ?", (keep_task_id,)).rowcount
+        else:
+            n_items = conn.execute("DELETE FROM sourcing_items").rowcount
+            n_tasks = conn.execute("DELETE FROM sourcing_tasks").rowcount
+    return {"deleted_items": max(0, n_items), "deleted_tasks": max(0, n_tasks)}
+
+
 def query_sourcing_items(task_id: str | None = None, spu_id: int | None = None) -> list[dict[str, Any]]:
     init_db()
     with _connect() as conn:

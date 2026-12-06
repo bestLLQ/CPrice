@@ -984,6 +984,29 @@ def test_refresh_history_for_rows_per_sku(monkeypatch):
     assert len(calls) == before
 
 
+def test_clear_sourcing_data_and_keep_current_task(tmp_path, monkeypatch):
+    """开始新扫描清空旧找货数据；keep_task_id 保留当前任务。"""
+    from backend import db
+
+    monkeypatch.setattr(db, "db_file", lambda: tmp_path / "t.db")
+    db.init_db()
+    db.create_sourcing_task("old1", "overseas", "旧关键词")
+    db.upsert_sourcing_item("old1", {"spu_id": 1, "sku_id": 11})
+    db.upsert_sourcing_item("old1", {"spu_id": 1, "sku_id": 12})
+    db.create_sourcing_task("new1", "overseas", "新关键词")
+    db.upsert_sourcing_item("new1", {"spu_id": 2, "sku_id": 21})
+
+    out = db.clear_sourcing_data(keep_task_id="new1")
+    assert out["deleted_items"] == 2 and out["deleted_tasks"] == 1
+    assert db.get_sourcing_task("old1") is None
+    assert db.get_sourcing_task("new1") is not None
+    assert len(db.query_sourcing_items()) == 1
+
+    out = db.clear_sourcing_data()
+    assert out["deleted_items"] == 1 and out["deleted_tasks"] == 1
+    assert db.query_sourcing_items() == []
+
+
 def test_sourcing_items_backfills_profit_blocks_for_legacy_rows(monkeypatch, tmp_path):
     """旧扫描行没有三大价差字段时，/api/sourcing/items 读取即补算（0 上游请求）。"""
     from backend import app as app_module, db

@@ -13,6 +13,9 @@
         </div>
         <div class="row">
           <button class="btn" @click="loadItems">刷新列表</button>
+          <button class="btn danger" :disabled="clearing || !rawItems.length" @click="clearData">
+            {{ clearing ? '清空中...' : '清空数据' }}
+          </button>
         </div>
       </div>
 
@@ -397,6 +400,7 @@ const maxSkus = ref(5)
 const task = ref(null)
 const rawItems = ref([])
 const refreshingHistory = ref(false)
+const clearing = ref(false)
 const soldModal = ref({ open: false, loading: false, error: '', spuId: 0, skuId: 0, size: '', title: '', records: [], trend: [] })
 let pollTimer = null
 
@@ -527,10 +531,32 @@ async function startScan() {
     }),
   })
   if (data.ok) {
+    // 新扫描会清空旧数据：本地列表/任务同步重置，只显示本次结果。
+    rawItems.value = []
     task.value = data.task
     startPolling()
   } else {
     alert(data.msg || '启动找货失败')
+  }
+}
+
+async function clearData() {
+  if (clearing.value) return
+  if (!confirm('确定清空全部找货数据吗？（历史明细和任务记录都会删除，运行中的扫描会停止）')) return
+  clearing.value = true
+  try {
+    const res = await api('/api/sourcing/clear', { method: 'POST' })
+    if (res.ok) {
+      clearInterval(pollTimer)
+      task.value = null
+      rawItems.value = []
+    } else {
+      alert(res.msg || '清空失败')
+    }
+  } catch (e) {
+    alert('清空失败：' + e.message)
+  } finally {
+    clearing.value = false
   }
 }
 
