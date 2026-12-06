@@ -173,6 +173,35 @@ def _extract_login_credentials(resp: dict[str, Any]) -> tuple[str, str, dict[str
     return x_tok.strip(), login_tok.strip(), data
 
 
+def _log_login_result(kind: str, resp: dict[str, Any], ok: bool) -> None:
+    """登录链路诊断日志：只记录状态/业务码/服务端消息，不落任何凭据。"""
+    import logging
+
+    log = logging.getLogger("cprice.auth")
+    status = _response_status(resp)
+    code = resp.get("code")
+    msg = str(resp.get("msg") or "")[:200]
+    x_tok, login_tok, _data = _extract_login_credentials(resp)
+    detail = (f"{kind}登录结果: ok={ok} http={status} code={code} msg={msg!r} "
+              f"xAuthToken={'有' if x_tok else '无'} loginToken={'有' if login_tok else '无'}")
+    if ok:
+        log.info(detail)
+    else:
+        log.warning(detail)
+
+
+def _login_fail_msg(resp: dict[str, Any], ok: bool, ok_msg: str) -> str:
+    """登录/发码失败时给出可操作的提示，尤其是 789 风控。"""
+    if ok:
+        return resp.get("msg") or ok_msg
+    code = str(resp.get("code") or "")
+    server_msg = str(resp.get("msg") or "").strip()
+    if code == "789":
+        return ("触发风控校验(789)：新设备首次登录请改用【短信验证码】登录；"
+                "若短信登录也返回789，说明验证过于频繁，请24小时后再试")
+    return server_msg or "登录失败"
+
+
 def _login_ok(resp: dict[str, Any]) -> bool:
     status = _response_status(resp)
     if status not in (None, 200):
@@ -437,7 +466,14 @@ def send_sms_code(phone: str) -> dict[str, Any]:
     resp = _handle_403_and_retry(resp, state, prof, lambda: login572.send_captcha(state, phone))
     resp = _handle_485_and_retry(resp, state, prof, lambda: login572.send_captcha(state, phone))
     ok = _response_status(resp) in (None, 200) and str(resp.get("code")) == "200"
-    return {"ok": ok, "code": resp.get("code"), "msg": resp.get("msg") or ("发送成功" if ok else "发送失败"), "raw": resp}
+    _log_login_result("短信验证码发送", resp, ok)
+    if ok:
+        msg = resp.get("msg") or "发送成功"
+    elif str(resp.get("code") or "") == "789":
+        msg = "验证码发送过于频繁(789)，触发号码级冷却，请24小时后再试"
+    else:
+        msg = resp.get("msg") or "发送失败"
+    return {"ok": ok, "code": resp.get("code"), "msg": msg, "raw": resp}
 
 
 def login_sms(phone: str, code: str) -> dict[str, Any]:
@@ -448,12 +484,13 @@ def login_sms(phone: str, code: str) -> dict[str, Any]:
     resp = _handle_403_and_retry(resp, state, prof, lambda: login572.union_login(state, phone, code))
     resp = _handle_485_and_retry(resp, state, prof, lambda: login572.union_login(state, phone, code))
     ok = _login_ok(resp)
+    _log_login_result("短信", resp, ok)
     if ok:
         _save_login_result(state, resp, phone)
     return {
         "ok": ok,
         "code": resp.get("code"),
-        "msg": resp.get("msg") or ("登录成功" if ok else "登录失败"),
+        "msg": _login_fail_msg(resp, ok, "登录成功"),
         "status": auth_status(),
     }
 
@@ -466,12 +503,13 @@ def login_password(phone: str, password: str) -> dict[str, Any]:
     resp = _handle_403_and_retry(resp, state, prof, lambda: login572.union_login_pwd(state, phone, password))
     resp = _handle_485_and_retry(resp, state, prof, lambda: login572.union_login_pwd(state, phone, password))
     ok = _login_ok(resp)
+    _log_login_result("密码", resp, ok)
     if ok:
         _save_login_result(state, resp, phone)
     return {
         "ok": ok,
         "code": resp.get("code"),
-        "msg": resp.get("msg") or ("登录成功" if ok else "登录失败"),
+        "msg": _login_fail_msg(resp, ok, "登录成功"),
         "status": auth_status(),
     }
 
