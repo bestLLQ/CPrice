@@ -729,6 +729,15 @@ def api_sourcing_stop(task_id: str):
 @app.get("/api/sourcing/items")
 def api_sourcing_items(task_id: str | None = None):
     items = db.query_sourcing_items(task_id=task_id)
+    # 旧扫描数据没有三大价差板块字段：读取时按已有价格即时补算（0 上游请求），
+    # 保证老行也能显示 欧洲/闪电/还价 vs 闪电到手价 的价差与利润率。
+    for row in items:
+        if "eu_spread" not in row:
+            if "eu_buy_price" not in row:
+                row["eu_buy_price"] = row.get("overseas_price")
+            if "dom_lightning_buy_price" not in row:
+                row["dom_lightning_buy_price"] = row.get("dom_lightning_price")
+            row.update(sourcing.compute_profit_blocks(row))
     return {"ok": True, "items": items, "total": len(items)}
 
 

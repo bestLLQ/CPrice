@@ -984,6 +984,28 @@ def test_refresh_history_for_rows_per_sku(monkeypatch):
     assert len(calls) == before
 
 
+def test_sourcing_items_backfills_profit_blocks_for_legacy_rows(monkeypatch, tmp_path):
+    """旧扫描行没有三大价差字段时，/api/sourcing/items 读取即补算（0 上游请求）。"""
+    from backend import app as app_module, db
+
+    monkeypatch.setattr(db, "query_sourcing_items", lambda **kw: [{
+        "spu_id": 1, "sku_id": 11, "task_id": "t",
+        "dom_lightning_income": 500.0,
+        "overseas_price": 400.0,
+        "dom_lightning_price": 450.0,
+        "bargain_suggest": 420.0,
+        # 旧数据：没有任何 *_spread / eu_buy_price 字段
+    }])
+    out = app_module.api_sourcing_items()
+    r = out["items"][0]
+    assert r["eu_buy_price"] == 400.0
+    assert r["eu_spread"] == 100.0 and r["eu_profit_pct"] == 25.0
+    assert r["dom_lightning_buy_price"] == 450.0
+    assert r["lightning_spread"] == 50.0
+    assert r["bargain_spread"] == 80.0
+    assert r["spread"] == 100.0
+
+
 def test_compute_profit_blocks_three_sections():
     from backend.sourcing import compute_profit_blocks
 
