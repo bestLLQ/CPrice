@@ -874,10 +874,12 @@ def test_analyze_spu_sourcing_caches_bargain_list_and_history(monkeypatch):
         ]}}
     })
 
-    def fake_last_sold(sess, spu_id, limit=100, history_day=180):
+    def fake_last_sold(sess, spu_id, limit=100, history_day=180, sku_id=0, **kw):
         calls["last_sold_list"] += 1
+        calls.setdefault("sku_ids", []).append(sku_id)
+        spec = {11: "蓝色 XL", 12: "黑色 XL"}.get(sku_id, "蓝色 XL")
         return {"body": {"code": 200, "data": {"list": [
-            {"price": 50000, "propertiesValues": "蓝色 XL", "skuId": 11, "formatTime": "1小时前"},
+            {"price": 50000, "propertiesValues": spec, "skuId": sku_id or 11, "formatTime": "1小时前"},
         ]}}}
 
     def fake_buy_layer(sess, sid, spu_id, num=5):
@@ -900,10 +902,86 @@ def test_analyze_spu_sourcing_caches_bargain_list_and_history(monkeypatch):
     assert rows[1]["bargain_suggest"] == 410.0
     # Second SKU reused the cached skuPriceList from the first call.
     assert calls["query_sku_price_list"] == 1
+    # 近100件按每个 SKU 各查一次（弹窗与行内统计同源）。
+    assert calls["sku_ids"] == [11, 12]
     # Clicking "查看近100件" hits _history_cache without calling last_sold_list again.
-    detail = sourcing.fetch_sold_history_detail(999, limit=100, history_day=180)
+    detail = sourcing.fetch_sold_history_detail(999, limit=100, history_day=180, sku_id=11)
     assert len(detail["records"]) == 1
-    assert calls["last_sold_list"] == 1
+    assert detail["sku_id"] == 11
+    detail2 = sourcing.fetch_sold_history_detail(999, limit=100, history_day=180, sku_id=12)
+    assert detail2["records"][0]["spec"] == "黑色 XL"
+    assert calls["last_sold_list"] == 2
+
+
+def test_sold_history_detail_queries_selected_sku(monkeypatch):
+    """弹窗按选中行 SKU 查近100件：透传 skuId、缓存按 (spu,sku) 隔离。"""
+    from backend import dewu_bridge, sourcing
+    from dewu572 import api
+
+    sourcing._history_cache.clear()
+    captured = {}
+
+    monkeypatch.setattr(dewu_bridge, "get_session", lambda: object())
+
+    def fake_last_sold(sess, spu_id, **kwargs):
+        captured.update(kwargs)
+        return {"body": {"code": 200, "data": {"list": [
+            {"price": 50000, "propertiesValues": "黑色 XL", "skuId": kwargs.get("sku_id"),
+             "formatTime": "1小时前"},
+        ]}}}
+
+    monkeypatch.setattr(api, "last_sold_list", fake_last_sold)
+
+    detail = sourcing.fetch_sold_history_detail(123, sku_id=456)
+    assert captured["sku_id"] == 456
+    assert captured["limit"] == 100
+    assert captured["history_day"] == 180
+    assert detail["sku_id"] == 456
+    assert len(detail["records"]) == 1
+
+    # 同一 (spu, sku) 命中缓存，不再打上游；换 SKU 则重新查询。
+    sourcing.fetch_sold_history_detail(123, sku_id=456)
+    assert captured["sku_id"] == 456
+    sourcing.fetch_sold_history_detail(123, sku_id=789)
+    assert captured["sku_id"] == 789
+
+
+def test_refresh_history_for_rows_per_sku(monkeypatch):
+    """行内近100件统计同样按 SKU 查询，同 (spu,sku) 去重、不同 SKU 独立。"""
+    from backend import dewu_bridge, sourcing
+    from dewu572 import api
+
+    sourcing._history_cache.clear()
+    calls = []
+
+    monkeypatch.setattr(dewu_bridge, "get_session", lambda: object())
+
+    def fake_last_sold(sess, spu_id, limit=100, history_day=180, sku_id=0, **kw):
+        calls.append((spu_id, sku_id))
+        price = 50000 if sku_id == 11 else 60000
+        return {"body": {"code": 200, "data": {"list": [
+            {"price": price, "skuId": sku_id, "formatTime": "2小时前"},
+        ]}}}
+
+    monkeypatch.setattr(api, "last_sold_list", fake_last_sold)
+    monkeypatch.setattr(api, "query_sku_price_list", lambda *a, **k: {"body": {"code": 200, "data": {}}})
+    monkeypatch.setattr(api, "detail_v5", lambda *a, **k: {"body": {"code": 200, "data": {"detail": {}}}})
+
+    rows = [
+        {"spu_id": 1, "sku_id": 11, "mode": "overseas", "signals": []},
+        {"spu_id": 1, "sku_id": 11, "mode": "overseas", "signals": []},
+        {"spu_id": 1, "sku_id": 12, "mode": "overseas", "signals": []},
+    ]
+    stat = sourcing.refresh_history_for_rows(rows)
+    assert calls == [(1, 11), (1, 12)]
+    assert stat["spus"] == 1 and stat["skus"] == 2
+    assert rows[0]["sold_count"] == 1
+    assert rows[2]["hist_max"] == 600.0
+    # 弹窗缓存已预热：点「查看」不再发请求。
+    before = len(calls)
+    detail = sourcing.fetch_sold_history_detail(1, sku_id=12)
+    assert detail["records"][0]["price"] == 600.0
+    assert len(calls) == before
 
 
 def test_compute_profit_blocks_three_sections():
@@ -960,7 +1038,7 @@ def test_analyze_spu_sourcing_profit_blocks_europe_and_lightning(monkeypatch):
     monkeypatch.setattr(api, "sku_selector", lambda sess, spu_id, scene="BUY": {
         "body": {"code": 200, "data": {"skuList": [{"skuId": 21, "skuProp": "42.5"}]}}
     })
-    monkeypatch.setattr(api, "last_sold_list", lambda sess, spu_id, limit=100, history_day=180: {
+    monkeypatch.setattr(api, "last_sold_list", lambda sess, spu_id, limit=100, history_day=180, sku_id=0, **kw: {
         "body": {"code": 200, "data": {"list": [
             {"price": 50000, "propertiesValues": "42.5", "skuId": 21, "formatTime": "1小时前"},
         ]}}

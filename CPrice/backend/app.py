@@ -733,10 +733,14 @@ def api_sourcing_items(task_id: str | None = None):
 
 
 @app.get("/api/sourcing/sold-history")
-def api_sourcing_sold_history(spu_id: int, limit: int = 100):
-    """Raw 近N件成交明细 + 价格趋势 for the "查看" detail modal."""
+def api_sourcing_sold_history(spu_id: int, limit: int = 100, sku_id: int = 0):
+    """Raw 近N件成交明细 + 价格趋势 for the "查看" detail modal。
+
+    sku_id>0 时只查该规格（选中行 SKU）的近100件成交。
+    """
     try:
-        return {"ok": True, **sourcing.fetch_sold_history_detail(int(spu_id), limit=max(1, min(int(limit), 100)))}
+        return {"ok": True, **sourcing.fetch_sold_history_detail(
+            int(spu_id), limit=max(1, min(int(limit), 100)), sku_id=int(sku_id or 0))}
     except Exception as exc:
         return JSONResponse({"ok": False, "msg": str(exc)}, status_code=502)
 

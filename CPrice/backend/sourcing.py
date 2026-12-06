@@ -31,8 +31,9 @@ OVERSEAS_REGIONS = [
 DOMESTIC_KEYWORDS = ("闪电", "普通", "极速", "现货", "顺丰", "国内", "品牌专供", "95分")
 
 # 近N件成交明细 TTL 缓存：反复点「查看」不必每次都打上游，Windows 上尤其明显。
+# key = (spu_id, sku_id, limit, history_day)；sku_id=0 表示 SPU 全规格。
 _HISTORY_CACHE_TTL = 300.0
-_history_cache: dict[tuple[int, int, int], tuple[float, dict[str, Any]]] = {}
+_history_cache: dict[tuple[int, int, int, int], tuple[float, dict[str, Any]]] = {}
 
 
 def detect_overseas_region(channel_name: str, trade_type: Any = None) -> str:
@@ -373,20 +374,29 @@ def _build_sold_history_detail(spu_id: int, data: dict[str, Any] | None) -> dict
     return {"spu_id": spu_id, **summary, "records": records, "trend": trend[-180:]}
 
 
-def fetch_sold_history_detail(spu_id: int, limit: int = 100, history_day: int = 180) -> dict[str, Any]:
-    """Fetch the raw 近N件成交明细 + 价格趋势 for one SPU (for the detail modal)."""
+def fetch_sold_history_detail(spu_id: int, limit: int = 100, history_day: int = 180,
+                              sku_id: int = 0) -> dict[str, Any]:
+    """Fetch the raw 近N件成交明细 + 价格趋势（for the detail modal）。
+
+    ``sku_id``>0 时按该规格（SKU）查近 N 件成交——弹窗展示的是选中行
+    这一规格自己的销量/历史价，而不是 SPU 全规格混在一起的数据。
+    """
     from dewu572 import api
 
-    key = (int(spu_id), int(limit), int(history_day))
+    spu_id, sku_id = int(spu_id), int(sku_id or 0)
+    key = (spu_id, sku_id, int(limit), int(history_day))
     now = time.time()
     cached = _history_cache.get(key)
     if cached and now - cached[0] < _HISTORY_CACHE_TTL:
         return dict(cached[1])
 
     sess = dewu_bridge.get_session()
-    resp = dewu_bridge._unwrap(api.last_sold_list(sess, spu_id, limit=limit, history_day=history_day))
-    dewu_bridge._raise_if_blocked(resp, f"近{limit}件成交明细(SPU {spu_id})")
+    resp = dewu_bridge._unwrap(api.last_sold_list(sess, spu_id, limit=limit, history_day=history_day,
+                                                  sku_id=sku_id))
+    scope = f"SPU {spu_id}" + (f" SKU {sku_id}" if sku_id else "")
+    dewu_bridge._raise_if_blocked(resp, f"近{limit}件成交明细({scope})")
     result = _build_sold_history_detail(spu_id, resp.get("data") or {})
+    result["sku_id"] = sku_id
     _history_cache[key] = (time.time(), result)
     return dict(result)
 
@@ -408,16 +418,28 @@ def refresh_history_for_rows(rows: list[dict[str, Any]], gap_seconds: float = 1.
     from dewu572 import api
 
     sess = dewu_bridge.get_session()
-    cache: dict[int, dict[str, Any]] = {}
+    # 近100件按「选中行规格(SKU)」查询；同 (spu,sku) 只打一次上游。
+    cache: dict[tuple[int, int], dict[str, Any]] = {}
+    spus_seen: set[int] = set()
     for row in rows:
         spu_id = int(row.get("spu_id") or 0)
+        sid = int(row.get("sku_id") or 0)
         if not spu_id:
             continue
-        if spu_id not in cache:
-            resp = dewu_bridge._unwrap(api.last_sold_list(sess, spu_id, limit=100, history_day=180))
-            dewu_bridge._raise_if_blocked(resp, f"近100件成交(SPU {spu_id})")
-            cache[spu_id] = summarize_sold_history(resp.get("data") or {})
-        apply_history_to_row(row, cache[spu_id])
+        spus_seen.add(spu_id)
+        key = (spu_id, sid)
+        if key not in cache:
+            resp = dewu_bridge._unwrap(api.last_sold_list(sess, spu_id, limit=100, history_day=180,
+                                                          sku_id=sid))
+            scope = f"SPU {spu_id}" + (f" SKU {sid}" if sid else "")
+            dewu_bridge._raise_if_blocked(resp, f"近100件成交({scope})")
+            sold_data = resp.get("data") or {}
+            cache[key] = summarize_sold_history(sold_data)
+            # 顺手写入弹窗明细缓存：点「查看」0 请求秒开。
+            detail = _build_sold_history_detail(spu_id, sold_data)
+            detail["sku_id"] = sid
+            _history_cache[(spu_id, sid, 100, 180)] = (time.time(), detail)
+        apply_history_to_row(row, cache[key])
         # 旧数据补齐三大价差板块（老行没有 eu_buy_price 时按海外最低价回退）。
         if "eu_buy_price" not in row:
             row["eu_buy_price"] = row.get("overseas_price")
@@ -472,7 +494,7 @@ def refresh_history_for_rows(rows: list[dict[str, Any]], gap_seconds: float = 1.
             if info["article_number"]:
                 row["article_number"] = info["article_number"]
             row["article_numbers"] = info["article_numbers"]
-    return {"updated": len(rows), "spus": len(cache),
+    return {"updated": len(rows), "spus": len(spus_seen), "skus": len(cache),
             "bargain_skus": sum(1 for v in bargain_cache.values() if v)}
 
 
@@ -567,21 +589,24 @@ def analyze_spu_sourcing(
         for sid, row in sku_table_map.items():
             skus.append({"sku_id": sid, "size": row.get("size") or str(sid)})
 
-    # 3) Sales velocity (last 100 sold records) & historical high / low / avg / 30d / 180d low
-    sold_resp = dewu_bridge._unwrap(api.last_sold_list(sess, spu_id, limit=100, history_day=180))
-    dewu_bridge._raise_if_blocked(sold_resp, "近100件成交")
-    sold_data = (sold_resp.get("data") or {}) if isinstance(sold_resp, dict) else {}
-    hist = summarize_sold_history(sold_data)
-    # 顺手缓存近100件明细，点「查看」弹窗时 0 请求秒开。
-    _history_cache[(int(spu_id), 100, 180)] = (time.time(), _build_sold_history_detail(spu_id, sold_data))
-    sold_count = hist["sold_count"]
-    sold_100_hours = hist["sold_100_hours"]
-    sold_100_text = hist["sold_100_text"]
-    hist_max = hist["hist_max"]
-    hist_min = hist["hist_min"]
-    hist_avg = hist["hist_avg"]
-    low_30d = hist["low_30d"]
-    low_180d = hist["low_180d"]
+    # 3) Sales velocity per SKU：每个规格查自己的近100件成交（弹窗与行内统计同源）。
+    #    结果写入 _history_cache，点「查看」弹窗时 0 请求秒开。
+    hist_by_sku: dict[int, dict[str, Any]] = {}
+
+    def _sku_history(sid: int) -> dict[str, Any]:
+        if sid in hist_by_sku:
+            return hist_by_sku[sid]
+        sold_resp = dewu_bridge._unwrap(api.last_sold_list(sess, spu_id, limit=100, history_day=180,
+                                                           sku_id=sid))
+        scope = f"SPU {spu_id}" + (f" SKU {sid}" if sid else "")
+        dewu_bridge._raise_if_blocked(sold_resp, f"近100件成交({scope})")
+        sold_data = (sold_resp.get("data") or {}) if isinstance(sold_resp, dict) else {}
+        h = summarize_sold_history(sold_data)
+        detail = _build_sold_history_detail(spu_id, sold_data)
+        detail["sku_id"] = sid
+        _history_cache[(int(spu_id), int(sid), 100, 180)] = (time.time(), detail)
+        hist_by_sku[sid] = h
+        return h
 
     # Compute peer size median price for size-dip detection (第二大块情况3)
     all_normal_prices = [r["normal_price"] for r in sku_table_map.values() if r.get("normal_price")]
@@ -593,6 +618,15 @@ def analyze_spu_sourcing(
     for sku in skus[:max_skus]:
         sid = sku["sku_id"]
         size = sku["size"]
+        hist = _sku_history(sid)
+        sold_count = hist["sold_count"]
+        sold_100_hours = hist["sold_100_hours"]
+        sold_100_text = hist["sold_100_text"]
+        hist_max = hist["hist_max"]
+        hist_min = hist["hist_min"]
+        hist_avg = hist["hist_avg"]
+        low_30d = hist["low_30d"]
+        low_180d = hist["low_180d"]
         srow = sku_table_map.get(sid, {})
         dom_normal_price = srow.get("normal_price")
         dom_normal_income = srow.get("normal_income")
