@@ -984,6 +984,28 @@ def test_refresh_history_for_rows_per_sku(monkeypatch):
     assert len(calls) == before
 
 
+def test_clear_pricing_data_and_keep_current_task(tmp_path, monkeypatch):
+    """开始新核价任务清空旧品牌核价数据；keep_task_id 保留当前任务。"""
+    from backend import db
+
+    monkeypatch.setattr(db, "db_file", lambda: tmp_path / "t.db")
+    db.init_db()
+    db.create_task("old1", ["Nike"], [])
+    db.upsert_product("old1", {"spu_id": 1, "brand": "Nike", "title": "旧商品"})
+    db.create_task("new1", ["Adidas"], [])
+    db.upsert_product("new1", {"spu_id": 2, "brand": "Adidas", "title": "新商品"})
+
+    out = db.clear_pricing_data(keep_task_id="new1")
+    assert out["deleted_products"] == 1 and out["deleted_tasks"] == 1
+    assert db.get_task("old1") is None
+    assert db.get_task("new1") is not None
+    assert [p["spu_id"] for p in db.query_products(include_custom=True)] == [2]
+
+    out = db.clear_pricing_data()
+    assert out["deleted_products"] == 1 and out["deleted_tasks"] == 1
+    assert db.query_products(include_custom=True) == []
+
+
 def test_clear_sourcing_data_and_keep_current_task(tmp_path, monkeypatch):
     """开始新扫描清空旧找货数据；keep_task_id 保留当前任务。"""
     from backend import db

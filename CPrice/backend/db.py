@@ -342,6 +342,24 @@ def upsert_sourcing_item(task_id: str, item: dict[str, Any]) -> None:
         )
 
 
+def clear_pricing_data(keep_task_id: str | None = None) -> dict[str, int]:
+    """清空品牌核价历史数据（products + tasks）。
+
+    keep_task_id 不为空时保留该任务及其商品（用于"开始新任务时清掉旧数据"）。
+    """
+    init_db()
+    with _connect() as conn:
+        if keep_task_id:
+            n_items = conn.execute(
+                "DELETE FROM products WHERE task_id != ?", (keep_task_id,)).rowcount
+            n_tasks = conn.execute(
+                "DELETE FROM tasks WHERE id != ?", (keep_task_id,)).rowcount
+        else:
+            n_items = conn.execute("DELETE FROM products").rowcount
+            n_tasks = conn.execute("DELETE FROM tasks").rowcount
+    return {"deleted_products": max(0, n_items), "deleted_tasks": max(0, n_tasks)}
+
+
 def clear_sourcing_data(keep_task_id: str | None = None) -> dict[str, int]:
     """清空找货历史数据（明细 + 任务记录）。
 

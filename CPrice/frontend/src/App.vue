@@ -206,6 +206,9 @@
                 <input v-model="includeCustom" type="checkbox" @change="loadProducts" /> 显示已过滤定制品
               </label>
               <button class="btn" @click="loadProducts">刷新</button>
+              <button class="btn danger" :disabled="clearingProducts || !products.length" @click="clearProducts">
+                {{ clearingProducts ? '清空中...' : '清空数据' }}
+              </button>
             </div>
           </div>
 
@@ -377,6 +380,7 @@ const settingsOk = ref(true)
 
 const task = ref(null)
 const products = ref([])
+const clearingProducts = ref(false)
 const searchFilter = ref('')
 const includeCustom = ref(false)
 const activeProduct = ref(null)
@@ -605,10 +609,32 @@ async function startTask() {
     body: JSON.stringify({ brands: brands.value, categories: cats }),
   })
   if (data.ok) {
+    // 新任务会清空旧核价数据：本地列表同步重置，只显示本次结果。
+    products.value = []
     task.value = data.task
     startPolling()
   } else {
     alert(data.msg || '启动任务失败')
+  }
+}
+
+async function clearProducts() {
+  if (clearingProducts.value) return
+  if (!confirm('确定清空全部品牌核价数据吗？（历史商品和任务记录都会删除，运行中的任务会停止）')) return
+  clearingProducts.value = true
+  try {
+    const res = await api('/api/products/clear', { method: 'POST' })
+    if (res.ok) {
+      clearInterval(pollTimer)
+      task.value = null
+      products.value = []
+    } else {
+      alert(res.msg || '清空失败')
+    }
+  } catch (e) {
+    alert('清空失败：' + String(e))
+  } finally {
+    clearingProducts.value = false
   }
 }
 

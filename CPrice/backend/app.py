@@ -399,11 +399,12 @@ def _run_task_worker(task_id: str, brands: list[str], categories: list[dict[str,
                         db.update_task(task_id, fetched_count=fetched)
                         if collected_for_pair >= max_products:
                             break
-                        if _check_ctrl(task_id, gap):
+                        # PACER 已按「请求间隔」统一节流，这里不再额外 sleep（避免双重等待）。
+                        if _check_ctrl(task_id):
                             return
                     if collected_for_pair >= max_products:
                         break
-                    if _check_ctrl(task_id, gap):
+                    if _check_ctrl(task_id):
                         return
 
                 done_steps += 1
@@ -421,6 +422,11 @@ def api_task_start(req: TaskStartReq):
         return JSONResponse({"ok": False, "msg": "请先输入或导入至少一个品牌"}, status_code=400)
     if not dewu_bridge.auth_status()["logged_in"]:
         return JSONResponse({"ok": False, "msg": "请先登录得物账号"}, status_code=401)
+    # 每次开始新核价任务先清空之前的品牌核价数据，列表只保留本次结果。
+    cleared = db.clear_pricing_data()
+    if cleared["deleted_products"] or cleared["deleted_tasks"]:
+        logger.info("核价: 开始新任务，已清空旧数据 %s 条商品 / %s 个任务",
+                    cleared["deleted_products"], cleared["deleted_tasks"])
     task_id = uuid.uuid4().hex[:12]
     task = db.create_task(task_id, brands, req.categories)
     with _LOCK:
@@ -463,6 +469,17 @@ def api_task_stop(task_id: str):
         _TASK_CONTROLS[task_id]["stop"] = True
     db.update_task(task_id, status="stopped")
     return {"ok": True, "task": db.get_task(task_id)}
+
+
+@app.post("/api/products/clear")
+def api_products_clear():
+    """手动清空全部品牌核价历史（商品 + 任务）。运行中的任务先停止。"""
+    for tid, ctrl in list(_TASK_CONTROLS.items()):
+        ctrl["stop"] = True
+    cleared = db.clear_pricing_data()
+    logger.info("核价: 手动清空历史数据 %s 条商品 / %s 个任务",
+                cleared["deleted_products"], cleared["deleted_tasks"])
+    return {"ok": True, **cleared}
 
 
 @app.get("/api/products")
@@ -645,7 +662,8 @@ def _run_sourcing_worker(task_id: str, req: SourcingStartReq) -> None:
                     break
             if len(candidates) >= req.max_spus:
                 break
-            if _check_sourcing_ctrl(task_id, gap * 0.5):
+            # PACER 已统一节流，翻页间不再额外 sleep。
+            if _check_sourcing_ctrl(task_id):
                 return
 
         db.update_sourcing_task(task_id, total_spus=len(candidates))
@@ -671,7 +689,8 @@ def _run_sourcing_worker(task_id: str, req: SourcingStartReq) -> None:
                 found_rows += 1
             done_spus += 1
             db.update_sourcing_task(task_id, done_spus=done_spus, found_rows=found_rows)
-            if _check_sourcing_ctrl(task_id, gap):
+            # PACER 已统一节流，SPU 之间不再额外 sleep（否则每款多等一个 gap）。
+            if _check_sourcing_ctrl(task_id):
                 return
 
         db.update_sourcing_task(task_id, status="done", current_title="")
