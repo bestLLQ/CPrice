@@ -113,31 +113,37 @@ def _legacy_profile() -> dict:
     }
 
 
-def test_legacy_profile_rotates_every_identity_field(monkeypatch, tmp_path):
+def test_legacy_profile_is_reused_never_rotated(monkeypatch, tmp_path):
+    """旧版画像绝不自动轮换：uuid/OAID/指纹/SK 原样保留，只补元数据。"""
     monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
     from backend import identity
     from backend.paths import profile_file
 
     old = _legacy_profile()
     profile_file().write_text(json.dumps(old), encoding="utf-8")
-    monkeypatch.setattr(identity, "mint_sk", lambda: "M" * 92)
+
+    def _no_mint():
+        raise AssertionError("reusing a legacy profile must not mint a new SK")
+
+    monkeypatch.setattr(identity, "mint_sk", _no_mint)
 
     prof = identity.ensure_profile()
     saved = json.loads(profile_file().read_text(encoding="utf-8"))
 
+    assert prof["uuid"] == old["uuid"]
+    assert prof["oaid"] == old["oaid"]
+    assert prof["shumeiid_fingerprint"] == old["shumeiid_fingerprint"]
+    assert prof["shumeiid"] == old["shumeiid"]
+    assert prof["sk"] == old["sk"]
+    assert prof["sk_source"] == "existing"
     assert prof["identity_version"] == identity.IDENTITY_VERSION == 2
-    assert prof["uuid"] != old["uuid"]
-    assert prof["oaid"] != old["oaid"]
-    assert prof["shumeiid_fingerprint"] != old["shumeiid_fingerprint"]
-    assert prof["shumeiid"] != old["shumeiid"]
-    assert prof["shumeiid"] == prof["shumeiid_ts"] + prof["shumeiid_fingerprint"]
-    assert prof["sk"] == "M" * 92
-    assert prof["sk_source"] == "mint"
+    assert prof["managed_by"] == "cprice"
     assert saved == prof
     assert identity.profile_problems(saved) == []
 
 
-def test_shared_template_sk_is_dropped_by_full_rotation(monkeypatch, tmp_path):
+def test_existing_sk_is_kept_even_if_not_mint_source(monkeypatch, tmp_path):
+    """已有可用 SK（无论来源标记）都保留，不换设备、不丢登录态。"""
     monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
     from backend import identity
     from backend.paths import profile_file
@@ -154,11 +160,29 @@ def test_shared_template_sk_is_dropped_by_full_rotation(monkeypatch, tmp_path):
 
     prof = identity.ensure_profile()
     saved = json.loads(profile_file().read_text(encoding="utf-8"))
-    assert prof["sk"] == "Q" * 92
-    assert prof["sk_source"] == "mint"
-    assert saved["sk"] != attached_sk
-    assert saved["uuid"] != old["uuid"]
-    assert saved["oaid"] != old["oaid"]
+    assert prof["sk"] == attached_sk
+    assert prof["sk_source"] == "template"
+    assert saved["uuid"] == old["uuid"]
+
+
+def test_unusable_profile_rebuilds_and_keeps_backup(monkeypatch, tmp_path):
+    """核心身份字段损坏时才重建，且旧 profile 落 .bak 备份可找回。"""
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import identity
+    from backend.paths import profile_file
+
+    old = _legacy_profile()
+    old["sk"] = ""  # 核心字段损坏
+    profile_file().write_text(json.dumps(old), encoding="utf-8")
+    monkeypatch.setattr(identity, "mint_sk", lambda: "R" * 92)
+
+    prof = identity.ensure_profile()
+    assert prof["uuid"] != old["uuid"]
+    assert prof["sk"] == "R" * 92
+    backups = list(tmp_path.glob("device_profile.json.bak-*"))
+    assert len(backups) == 1
+    assert json.loads(backups[0].read_text(encoding="utf-8")) == old
+    assert prof["oaid"] != old["oaid"]
 
 
 def test_device_reset_propagates_mint_failure(monkeypatch, tmp_path):

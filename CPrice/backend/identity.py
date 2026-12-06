@@ -5,11 +5,13 @@ Every install owns one complete device identity: a real handset record from
 battery + first-install telemetry, and an SK minted online for that identity.
 No shared/bootstrap SK is embedded in the application.
 
-A profile is written only after the SK has been minted successfully.  Legacy
-profiles (``identity_version`` below :data:`IDENTITY_VERSION`) are never
-patched in place: rotating the identity generates *all* per-install fields
-again (uuid / OAID / fingerprint / shumeiid / SK), so an old fingerprint can
-never leak into the new device.
+A profile is written only after the SK has been minted successfully.  An
+existing identity is NEVER rotated automatically: legacy profiles keep their
+uuid / OAID / shumeiid / SK (and therefore their login session); only missing
+metadata is backfilled.  A brand-new identity is created only on first run,
+when the core identity fields are unusable, or via the explicit
+"重建设备身份" button (``force=True``).  Every replacement keeps a timestamped
+``.bak-*`` copy of the previous profile so history can be restored.
 """
 from __future__ import annotations
 
@@ -257,6 +259,19 @@ def _atomic_json_write(path: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _backup_existing(path: Path) -> None:
+    """Keep a timestamped copy before a profile/session is replaced."""
+    try:
+        if path.is_file():
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            bak = path.with_name(path.name + f".bak-{stamp}")
+            if not bak.exists():
+                bak.write_bytes(path.read_bytes())
+                logger.info("backed up %s -> %s", path.name, bak.name)
+    except Exception:  # noqa: BLE001 - backup must never block the write
+        logger.exception("could not back up %s", path)
+
+
 def _write_profile(pf: Path, prof: dict[str, Any]) -> None:
     _atomic_json_write(pf, prof)
 
@@ -306,8 +321,8 @@ def profile_problems(prof: dict[str, Any] | None) -> list[str]:
     ):
         problems.append("shumeiid 与时间戳/指纹不一致")
 
-    if not _valid_sk(prof.get("sk")) or prof.get("sk_source") != "mint":
-        problems.append("SK 不是本机在线铸造的令牌")
+    if not _valid_sk(prof.get("sk")):
+        problems.append("SK 缺失或格式非法")
 
     trait = str(prof.get("device_trait") or "")
     spec = _catalog_by_trait().get(trait)
@@ -516,6 +531,7 @@ def _reset_session_identity() -> None:
     phone = str(state.get("phone") or "")
     keep: dict[str, Any] = {"phone": phone} if phone else {}
     try:
+        _backup_existing(sf)
         _atomic_json_write(sf, keep)
     except Exception:  # noqa: BLE001 - profile rotation must still succeed
         logger.exception("could not clear stale session identity")
@@ -554,16 +570,81 @@ def refresh_sk(reason: str = "") -> str:
     return sk
 
 
+def _core_identity_unusable(prof: dict[str, Any] | None) -> list[str]:
+    """Only these problems justify rebuilding the device (loses login)."""
+    if not isinstance(prof, dict):
+        return ["profile 不是 JSON 对象"]
+    problems: list[str] = []
+    for key, length in _IDENTITY_HEX_FIELDS.items():
+        if not _is_hex(prof.get(key), length):
+            problems.append(f"{key} 格式不正确")
+    fp = prof.get("shumeiid_fingerprint")
+    ts = prof.get("shumeiid_ts")
+    shumeiid = prof.get("shumeiid")
+    if (not isinstance(ts, str) or not re.fullmatch(r"\d{14}", ts)
+            or not isinstance(fp, str) or not isinstance(shumeiid, str)
+            or shumeiid != ts + fp):
+        problems.append("shumeiid 与时间戳/指纹不一致")
+    if not _valid_sk(prof.get("sk")):
+        problems.append("SK 缺失或格式非法")
+    if not str(prof.get("device_trait") or ""):
+        problems.append("device_trait 缺失")
+    return problems
+
+
+def _backfill_profile_meta(prof: dict[str, Any]) -> bool:
+    """Fill non-identity metadata on a reused profile; never touch identity."""
+    changed = False
+
+    def _set(key: str, value: Any) -> None:
+        nonlocal changed
+        if prof.get(key) != value:
+            prof[key] = value
+            changed = True
+
+    _set("identity_version", IDENTITY_VERSION)
+    _set("managed_by", "cprice")
+    if not prof.get("sk_source"):
+        _set("sk_source", "existing")
+    spec = _catalog_by_trait().get(str(prof.get("device_trait") or ""))
+    if spec is not None:
+        for key in SPEC_FIELDS:
+            if key == "device_trait":
+                continue
+            if prof.get(key) in (None, ""):
+                _set(key, spec[key])
+        if not prof.get("device_catalog_version"):
+            _set("device_catalog_version",
+                 str(load_device_catalog().get("catalog_version") or ""))
+    now = int(time.time())
+    if not isinstance(prof.get("created_at"), int):
+        _set("created_at", now)
+    install = prof.get("first_install_time")
+    if (isinstance(install, bool) or not isinstance(install, int)
+            or not 0 < install <= now * 1000):
+        _set("first_install_time", now * 1000)
+    battery = prof.get("battery_level")
+    if (isinstance(battery, bool) or not isinstance(battery, (int, float))
+            or not 0 <= float(battery) <= 100):
+        _set("battery_level", 80.0)
+    if prof.get("is_charging") not in (0, 1):
+        _set("is_charging", 0)
+    if not isinstance(prof.get("battery_updated_at"), int):
+        _set("battery_updated_at", now * 1000)
+    return changed
+
+
 def ensure_profile(force: bool = False,
                    spec: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return this install's device profile, creating + minting it if needed.
 
-    A complete v2 profile with an online-minted SK is stable across restarts.
-    A legacy/corrupt/template profile, or ``force=True`` (the "重建设备身份"
-    button), creates a completely new identity: uuid, OAID, Shumei id, device
-    record, telemetry and SK are all regenerated.  The profile file is only
-    replaced after minting succeeds, so a network failure never leaves a
-    half-written or fallback identity behind.
+    An existing profile with usable core identity fields (uuid / OAID /
+    shumeiid / SK) is ALWAYS reused, even if it is a legacy version: identity
+    is never rotated automatically, so the login session survives upgrades.
+    A brand-new identity is created only on first run, when core fields are
+    unusable, or with ``force=True`` (the "重建设备身份" button).  The previous
+    profile is backed up to ``.bak-*`` before replacement, and the file is
+    only replaced after minting succeeds.
     """
     pf = profile_file()
     if not force and pf.is_file():
@@ -571,11 +652,24 @@ def ensure_profile(force: bool = False,
             prof = json.loads(pf.read_text(encoding="utf-8"))
         except Exception:
             prof = None
-        problems = profile_problems(prof)
-        if not problems:
+        core_problems = _core_identity_unusable(prof)
+        if not core_problems:
+            # NEVER rotate automatically: keep uuid/OAID/shumeiid/SK and the
+            # login session bound to them. Only backfill metadata.
+            if _backfill_profile_meta(prof):
+                _write_profile(pf, prof)
+                logger.info("backfilled profile metadata for %s (identity kept)",
+                            prof.get("uuid"))
+            soft = profile_problems(prof)
+            if soft:
+                logger.warning("keeping existing device identity %s despite: %s",
+                               prof.get("uuid"), "; ".join(soft))
             return prof  # type: ignore[return-value]
-        logger.warning("rotating device identity: %s", "; ".join(problems))
+        logger.warning("device identity unusable (%s); rebuilding",
+                       "; ".join(core_problems))
 
+    if pf.is_file():
+        _backup_existing(pf)
     prof = new_profile(spec)
     sk = _fresh_sk(prof)
     if not sk:

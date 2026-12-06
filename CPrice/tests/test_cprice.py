@@ -743,7 +743,8 @@ def test_first_run_device_identity_is_generated_once(tmp_path, monkeypatch):
     assert p3["sk"] == "9" * 92
 
 
-def test_legacy_profile_is_rotated_not_patched(tmp_path, monkeypatch):
+def test_legacy_profile_keeps_identity_and_login_binding(tmp_path, monkeypatch):
+    """升级不轮换设备：旧 uuid/oaid/shumeiid/SK 保留，登录态不失效。"""
     monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
     from backend import identity
     from backend.paths import profile_file
@@ -768,12 +769,12 @@ def test_legacy_profile_is_rotated_not_patched(tmp_path, monkeypatch):
     monkeypatch.setattr(identity, "mint_sk", lambda: "6" * 92)
 
     prof = identity.ensure_profile()
-    assert prof["uuid"] != old_uuid
-    assert prof["oaid"] != old_oaid
-    assert prof["shumeiid_fingerprint"] != old_fp
-    assert prof["shumeiid"] != "20240101000000" + old_fp
-    assert prof["sk"] == "6" * 92
-    assert prof["sk_source"] == "mint"
+    assert prof["uuid"] == old_uuid
+    assert prof["oaid"] == old_oaid
+    assert prof["shumeiid_fingerprint"] == old_fp
+    assert prof["shumeiid"] == "20240101000000" + old_fp
+    assert prof["sk"] == "8" * 92
+    assert prof["sk_source"] == "existing"
     assert prof["identity_version"] == 2
     assert identity.profile_problems(prof) == []
 
