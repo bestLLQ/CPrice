@@ -248,7 +248,9 @@ def parse_bargain_estimate(sku_price_item: dict[str, Any]) -> dict[str, Any]:
 def compute_profit_blocks(row: dict[str, Any]) -> dict[str, Any]:
     """三大对比板块（统一以闪电到手价为卖出基准，价差越高越好）：
 
-    1. eu_*        欧洲购买价 vs 闪电到手价（无欧洲渠道时回退其它海外最低价）
+    1. eu_*        海外购买价 vs 闪电到手价（不限欧洲：按实际最低价渠道的
+                   地区展示，如 韩国/日本/美国/保税直发…；字段名保留 eu_*
+                   兼容旧数据、筛选与排序）
     2. lightning_* 闪电购买价 vs 闪电到手价
     3. bargain_*   推荐还价 vs 闪电到手价
 
@@ -256,6 +258,16 @@ def compute_profit_blocks(row: dict[str, Any]) -> dict[str, Any]:
     """
     income = row.get("dom_lightning_income")
     out: dict[str, Any] = {}
+    # 板块1的地区标签：优先新字段 overseas_region（实际最低价渠道的地区），
+    # 其次渠道名推断，旧数据只有 overseas_regions 列表时取第一个，兜底「海外」。
+    region = str(row.get("overseas_region") or "").strip()
+    if not region:
+        region = detect_overseas_region(row.get("overseas_channel") or "")
+    if not region:
+        regs = row.get("overseas_regions") or []
+        if isinstance(regs, list) and regs:
+            region = str(regs[0])
+    out["overseas_region_label"] = region or ("海外" if row.get("eu_buy_price") else "")
     for key, cost_key in (("eu", "eu_buy_price"),
                           ("lightning", "dom_lightning_buy_price"),
                           ("bargain", "bargain_suggest")):
@@ -646,7 +658,7 @@ def analyze_spu_sourcing(
         overseas_ranks: list[float] = []
         overseas_stock: int | None = None
         overseas_channel_name = ""
-        europe_ranks: list[float] = []
+        overseas_region_tag = ""
 
         domestic_ranks: list[float] = []
         domestic_stock: int | None = None
@@ -672,9 +684,8 @@ def analyze_spu_sourcing(
                 if tiers and (not overseas_ranks or tiers[0] < overseas_ranks[0]):
                     overseas_ranks = tiers
                     overseas_channel_name = cname or region
+                    overseas_region_tag = region
                     overseas_stock = ch_stock
-                if region == "欧洲" and tiers and (not europe_ranks or tiers[0] < europe_ranks[0]):
-                    europe_ranks = tiers
             else:
                 if tiers and (not domestic_ranks or tiers[0] < domestic_ranks[0]):
                     domestic_ranks = tiers
@@ -687,8 +698,9 @@ def analyze_spu_sourcing(
         overseas_price = overseas_ranks[0] if overseas_ranks else None
         overseas_2nd = overseas_ranks[1] if len(overseas_ranks) >= 2 else None
         overseas_3rd = overseas_ranks[2] if len(overseas_ranks) >= 3 else None
-        # 板块1 优先欧洲渠道最低价；无欧洲渠道时回退其它海外最低价。
-        eu_buy_price = europe_ranks[0] if europe_ranks else overseas_price
+        # 板块1 = 全部海外/保税渠道中的最低购买价（不限欧洲），
+        # 展示时带上实际地区（韩国/日本/美国/欧洲…）。字段名保留 eu_* 兼容旧数据。
+        eu_buy_price = overseas_price
         # 板块2 闪电直发买家购买价（缺渠道数据时回退卖家闪电标价）。
         dom_lightning_buy_price = lightning_buy_ranks[0] if lightning_buy_ranks else dom_lightning_price
 
@@ -696,7 +708,9 @@ def analyze_spu_sourcing(
         dom_buy_2nd = domestic_ranks[1] if len(domestic_ranks) >= 2 else None
         dom_buy_3rd = domestic_ranks[2] if len(domestic_ranks) >= 3 else None
 
-        # Price jump after selling out 1st item ("卖完还要涨X元")
+        # Price jump after selling out 1st item ("卖完还要涨X元")。
+        # 按地区/渠道算：最低价海外渠道内部第1→第2件的涨幅（同渠道才可比），
+        # 没有海外渠道时回退国内渠道第1→第2件。
         next_price_jump = None
         if overseas_price is not None and overseas_2nd is not None:
             next_price_jump = round(overseas_2nd - overseas_price, 2)
@@ -729,6 +743,8 @@ def analyze_spu_sourcing(
         profit_blocks = compute_profit_blocks({
             "dom_lightning_income": dom_lightning_income,
             "eu_buy_price": eu_buy_price,
+            "overseas_region": overseas_region_tag,
+            "overseas_channel": overseas_channel_name,
             "dom_lightning_buy_price": dom_lightning_buy_price,
             "bargain_suggest": bargain_info["suggest_price"],
         })
@@ -785,6 +801,7 @@ def analyze_spu_sourcing(
             "image_url": image_url,
             "mode": mode,
             "overseas_regions": overseas_regions,
+            "overseas_region": overseas_region_tag,
             "overseas_channel": overseas_channel_name,
             "overseas_price": overseas_price,
             "overseas_2nd": overseas_2nd,
@@ -801,6 +818,7 @@ def analyze_spu_sourcing(
             "domestic_stock": domestic_stock,
             "next_price_jump": next_price_jump,
             "eu_buy_price": eu_buy_price,
+            "overseas_region_label": profit_blocks["overseas_region_label"],
             "dom_lightning_buy_price": dom_lightning_buy_price,
             "spread": spread,
             "profit_pct": profit_pct,

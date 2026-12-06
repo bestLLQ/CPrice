@@ -1157,16 +1157,21 @@ def test_analyze_spu_sourcing_profit_blocks_europe_and_lightning(monkeypatch):
     rows = sourcing.analyze_spu_sourcing(888, {"title": "Blocks"}, max_skus=1)
     assert len(rows) == 1
     r = rows[0]
-    # 板块1：欧洲渠道优先于其它海外最低价（380）。
-    assert r["eu_buy_price"] == 400.0
-    assert r["eu_spread"] == 100.0
-    assert r["eu_profit_pct"] == 25.0
+    # 板块1：不限欧洲，取全部海外渠道最低价（韩国 380 < 欧洲 400），带实际地区。
+    assert r["eu_buy_price"] == 380.0
+    assert r["overseas_region"] == "韩国"
+    assert r["overseas_region_label"] == "韩国"
+    assert r["eu_spread"] == 120.0
+    assert r["eu_profit_pct"] == round(120.0 / 380.0 * 100, 2)
+    # 售完涨：最低价渠道（韩国）只有 1 档 → 无同渠道第2件，回退国内 460→450 排序后无涨。
+    # 国内 ranks=[460]，海外 ranks=[380]（跨渠道不再混算）。
+    assert r["next_price_jump"] is None
     # 板块2：闪电直发买家渠道最低价。
     assert r["dom_lightning_buy_price"] == 450.0
     assert r["lightning_spread"] == 50.0
     # 板块3：推荐还价 520 vs 闪电到手 500 → 负价差。
     assert r["bargain_spread"] == -20.0
-    assert r["spread"] == 100.0 and r["profit_pct"] == 25.0
+    assert r["spread"] == 120.0 and r["profit_pct"] == round(120.0 / 380.0 * 100, 2)
 
 
 def test_fetch_product_pricing_sold_trend_uses_spu_100(monkeypatch):
@@ -1197,3 +1202,60 @@ def test_fetch_product_pricing_sold_trend_uses_spu_100(monkeypatch):
     assert captured["history_day"] == 180
     assert "property_value_id" not in captured
     assert len(out["trend_points"]) == 100
+
+
+def test_compute_profit_blocks_region_label_fallbacks():
+    """板块1地区标签：overseas_region > 渠道名推断 > regions列表 > 「海外」。"""
+    from backend.sourcing import compute_profit_blocks
+
+    base = {"dom_lightning_income": 500.0, "eu_buy_price": 400.0}
+    out = compute_profit_blocks({**base, "overseas_region": "日本", "overseas_channel": "欧洲直发"})
+    assert out["overseas_region_label"] == "日本"
+    out = compute_profit_blocks({**base, "overseas_channel": "全球购·韩国"})
+    assert out["overseas_region_label"] == "韩国"
+    out = compute_profit_blocks({**base, "overseas_regions": ["美国", "欧洲"]})
+    assert out["overseas_region_label"] == "美国"
+    out = compute_profit_blocks(base)
+    assert out["overseas_region_label"] == "海外"
+    out = compute_profit_blocks({"dom_lightning_income": 500.0})
+    assert out["overseas_region_label"] == ""
+
+
+def test_analyze_spu_sourcing_jump_within_same_region_channel(monkeypatch):
+    """售完涨按同渠道第1→第2件算；最低价渠道是美国时不再混用欧洲渠道价格。"""
+    from backend import dewu_bridge, sourcing
+    from dewu572 import api
+
+    sourcing._history_cache.clear()
+    monkeypatch.setattr(dewu_bridge, "get_session", lambda: object())
+    monkeypatch.setattr(dewu_bridge, "_extract_channels", lambda sess, spu_id, gap: {
+        "article_number": "ART-3",
+        "sku_table": [
+            {"sku_id": 31, "size": "42", "normal_price": 520.0, "normal_income": 480.0,
+             "lightning_price": 540.0, "lightning_income": 500.0},
+        ],
+    })
+    monkeypatch.setattr(api, "detail_v5", lambda sess, spu_id: {"body": {"code": 200, "data": {"detail": {"articleNumber": "ART-3"}}}})
+    monkeypatch.setattr(api, "sku_selector", lambda sess, spu_id, scene="BUY": {
+        "body": {"code": 200, "data": {"skuList": [{"skuId": 31, "skuProp": "42"}]}}
+    })
+    monkeypatch.setattr(api, "last_sold_list", lambda sess, spu_id, limit=100, history_day=180, sku_id=0, **kw: {
+        "body": {"code": 200, "data": {"list": []}}
+    })
+    monkeypatch.setattr(api, "buy_layer_multi", lambda sess, sid, spu_id, num=5: {
+        "body": {"code": 200, "data": {"tradeChannelInfoList": [
+            {"tradeType": 3, "tradeDesc": "欧洲直发", "details": [{"price": 30000}, {"price": 90000}]},
+            {"tradeType": 3, "tradeDesc": "全球购·美国", "details": [{"price": 35000}, {"price": 38000}]},
+        ]}}
+    })
+    monkeypatch.setattr(api, "query_sku_price_list", lambda sess, spu_id, sid: {
+        "body": {"code": 200, "data": {"skuPriceList": []}}
+    })
+
+    rows = sourcing.analyze_spu_sourcing(999, {"title": "Jump"}, max_skus=1)
+    r = rows[0]
+    # 最低海外渠道 = 欧洲 300（跨渠道最低），售完涨用同渠道第2件 900 → +600，
+    # 不能拿美国渠道的 380 混算。
+    assert r["eu_buy_price"] == 300.0
+    assert r["overseas_region_label"] == "欧洲"
+    assert r["next_price_jump"] == 600.0
