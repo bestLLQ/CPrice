@@ -108,11 +108,11 @@
           <input v-model.number="fMaxSoldHours" type="number" min="1" placeholder="如 18" />
         </div>
         <div style="width: 125px">
-          <label style="display: block; font-size: 11px; color: #6b7280">最小价差 ≥ (元)</label>
+          <label style="display: block; font-size: 11px; color: #6b7280" title="欧洲/闪电/还价任一板块价差达标即通过">最小价差 ≥ (元)</label>
           <input v-model.number="fMinSpread" type="number" placeholder="如 200" />
         </div>
         <div style="width: 125px">
-          <label style="display: block; font-size: 11px; color: #6b7280">最小利润率 ≥ (%)</label>
+          <label style="display: block; font-size: 11px; color: #6b7280" title="欧洲/闪电/还价任一板块利润率达标即通过">最小利润率 ≥ (%)</label>
           <input v-model.number="fMinProfitPct" type="number" placeholder="如 10" />
         </div>
         <div style="width: 135px">
@@ -153,7 +153,7 @@
               <th class="col-domestic">国内普通 / 闪电 / 立即变现</th>
               <th class="col-ranks">国内1/2/3名 & 库存</th>
               <th class="col-bargain">推荐还价 & 快速匹配</th>
-              <th class="col-spread">价差 / 利润率 / 售完涨</th>
+              <th class="col-spread" title="卖出基准统一为闪电到手价，购买价与到手价的价差越高越好">价差 / 利润率（vs闪电到手）/ 售完涨</th>
               <th class="col-sales">100件销量 & 历史高低</th>
               <th class="col-actions">操作</th>
             </tr>
@@ -240,13 +240,22 @@
                 </div>
                 <div v-if="!r.bargain_suggest" style="color: #9ca3af">-</div>
               </td>
-              <td class="col-spread nw" style="font-size: 12px; line-height: 1.6">
-                <div v-if="r.spread !== null">
-                  价差：<b :class="r.spread > 0 ? 'trend-up' : 'trend-down'">{{ r.spread > 0 ? '+' : '' }}¥{{ r.spread }}</b>
+              <td class="col-spread nw" style="font-size: 12px; line-height: 1.6" title="卖出基准=闪电到手价，价差越高越好">
+                <div v-if="r.eu_spread !== null && r.eu_spread !== undefined" :title="`欧洲购买价 ${fmtPrice(r.eu_buy_price)} vs 闪电到手 ${fmtPrice(r.dom_lightning_income)}`">
+                  欧洲：<b :class="r.eu_spread > 0 ? 'trend-up' : 'trend-down'">{{ r.eu_spread > 0 ? '+' : '' }}¥{{ r.eu_spread }}</b>
+                  <span style="color: #6b7280">({{ r.eu_profit_pct }}%)</span>
                 </div>
-                <div v-if="r.profit_pct !== null">
-                  利润率：<b>{{ r.profit_pct }}%</b>
+                <div v-else style="color: #9ca3af">欧洲：-</div>
+                <div v-if="r.lightning_spread !== null && r.lightning_spread !== undefined" :title="`闪电购买价 ${fmtPrice(r.dom_lightning_buy_price)} vs 闪电到手 ${fmtPrice(r.dom_lightning_income)}`">
+                  闪电：<b :class="r.lightning_spread > 0 ? 'trend-up' : 'trend-down'">{{ r.lightning_spread > 0 ? '+' : '' }}¥{{ r.lightning_spread }}</b>
+                  <span style="color: #6b7280">({{ r.lightning_profit_pct }}%)</span>
                 </div>
+                <div v-else style="color: #9ca3af">闪电：-</div>
+                <div v-if="r.bargain_spread !== null && r.bargain_spread !== undefined" :title="`推荐还价 ${fmtPrice(r.bargain_suggest)} vs 闪电到手 ${fmtPrice(r.dom_lightning_income)}`">
+                  还价：<b :class="r.bargain_spread > 0 ? 'trend-up' : 'trend-down'">{{ r.bargain_spread > 0 ? '+' : '' }}¥{{ r.bargain_spread }}</b>
+                  <span style="color: #6b7280">({{ r.bargain_profit_pct }}%)</span>
+                </div>
+                <div v-else style="color: #9ca3af">还价：-</div>
                 <div v-if="r.next_price_jump" style="color: #b91c1c">
                   售完涨：<b>+¥{{ r.next_price_jump }}</b>
                 </div>

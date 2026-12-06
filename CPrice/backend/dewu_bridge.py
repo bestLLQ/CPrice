@@ -866,15 +866,12 @@ def fetch_product_pricing(spu_id: int, search_item: dict[str, Any], gap_seconds:
     if sale_price is None:
         sale_price = channels.get("normal_price") or channels.get("lightning_price")
 
-    sold_resp = _unwrap(api.last_sold_list(sess, spu_id, limit=50, property_value_id=pvid))
+    # 销售趋势按 SPU 维度查询：点哪个尺码的 SPU 就取该 SPU 最近 100 件，
+    # 不再按 pvId（单尺码）过滤，也不做 50 件截断。
+    sold_resp = _unwrap(api.last_sold_list(sess, spu_id, limit=100, history_day=180))
     _raise_if_blocked(sold_resp, "历史成交")
     sold_data = (sold_resp.get("data") or {}) if isinstance(sold_resp, dict) else {}
     sold_rows = sold_data.get("list") or []
-    if not sold_rows and not sold_data.get("priceTrendPointList") and pvid:
-        sold_resp = _unwrap(api.last_sold_list(sess, spu_id, limit=50, property_value_id=0))
-        _raise_if_blocked(sold_resp, "历史成交")
-        sold_data = (sold_resp.get("data") or {}) if isinstance(sold_resp, dict) else {}
-        sold_rows = sold_data.get("list") or []
 
     points: list[dict[str, Any]] = []
     # Prefer official daily trend arrays from [937] last-sold-list when available

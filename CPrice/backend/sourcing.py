@@ -244,6 +244,34 @@ def parse_bargain_estimate(sku_price_item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def compute_profit_blocks(row: dict[str, Any]) -> dict[str, Any]:
+    """三大对比板块（统一以闪电到手价为卖出基准，价差越高越好）：
+
+    1. eu_*        欧洲购买价 vs 闪电到手价（无欧洲渠道时回退其它海外最低价）
+    2. lightning_* 闪电购买价 vs 闪电到手价
+    3. bargain_*   推荐还价 vs 闪电到手价
+
+    spread / profit_pct 取三块中的最大值，兼容既有筛选、排序与旧数据。
+    """
+    income = row.get("dom_lightning_income")
+    out: dict[str, Any] = {}
+    for key, cost_key in (("eu", "eu_buy_price"),
+                          ("lightning", "dom_lightning_buy_price"),
+                          ("bargain", "bargain_suggest")):
+        cost = row.get(cost_key)
+        spread = pct = None
+        if cost and income:
+            spread = round(income - cost, 2)
+            pct = round(spread / cost * 100.0, 2)
+        out[f"{key}_spread"] = spread
+        out[f"{key}_profit_pct"] = pct
+    spreads = [out[k] for k in ("eu_spread", "lightning_spread", "bargain_spread") if out[k] is not None]
+    pcts = [out[k] for k in ("eu_profit_pct", "lightning_profit_pct", "bargain_profit_pct") if out[k] is not None]
+    out["spread"] = max(spreads) if spreads else None
+    out["profit_pct"] = max(pcts) if pcts else None
+    return out
+
+
 def _ref_buy_price(row: dict[str, Any]) -> float | None:
     """Current buy-side reference price used for 30d/180d low-price signals."""
     mode = row.get("mode")
@@ -390,6 +418,12 @@ def refresh_history_for_rows(rows: list[dict[str, Any]], gap_seconds: float = 1.
             dewu_bridge._raise_if_blocked(resp, f"近100件成交(SPU {spu_id})")
             cache[spu_id] = summarize_sold_history(resp.get("data") or {})
         apply_history_to_row(row, cache[spu_id])
+        # 旧数据补齐三大价差板块（老行没有 eu_buy_price 时按海外最低价回退）。
+        if "eu_buy_price" not in row:
+            row["eu_buy_price"] = row.get("overseas_price")
+        if "dom_lightning_buy_price" not in row:
+            row["dom_lightning_buy_price"] = row.get("dom_lightning_price")
+        row.update(compute_profit_blocks(row))
 
     # Bargain backfill (one request per unique SKU missing it).
     bargain_cache: dict[tuple[int, int], dict[str, Any] | None] = {}
@@ -578,9 +612,11 @@ def analyze_spu_sourcing(
         overseas_ranks: list[float] = []
         overseas_stock: int | None = None
         overseas_channel_name = ""
+        europe_ranks: list[float] = []
 
         domestic_ranks: list[float] = []
         domestic_stock: int | None = None
+        lightning_buy_ranks: list[float] = []
 
         for ch in (mdata.get("tradeChannelInfoList") or []):
             if not isinstance(ch, dict):
@@ -603,14 +639,24 @@ def analyze_spu_sourcing(
                     overseas_ranks = tiers
                     overseas_channel_name = cname or region
                     overseas_stock = ch_stock
+                if region == "欧洲" and tiers and (not europe_ranks or tiers[0] < europe_ranks[0]):
+                    europe_ranks = tiers
             else:
                 if tiers and (not domestic_ranks or tiers[0] < domestic_ranks[0]):
                     domestic_ranks = tiers
                     domestic_stock = ch_stock
+                # 闪电直发购买渠道（tradeType=2 / 名称带「闪电」）。
+                if (tt == 2 or "闪电" in cname) and tiers and (
+                        not lightning_buy_ranks or tiers[0] < lightning_buy_ranks[0]):
+                    lightning_buy_ranks = tiers
 
         overseas_price = overseas_ranks[0] if overseas_ranks else None
         overseas_2nd = overseas_ranks[1] if len(overseas_ranks) >= 2 else None
         overseas_3rd = overseas_ranks[2] if len(overseas_ranks) >= 3 else None
+        # 板块1 优先欧洲渠道最低价；无欧洲渠道时回退其它海外最低价。
+        eu_buy_price = europe_ranks[0] if europe_ranks else overseas_price
+        # 板块2 闪电直发买家购买价（缺渠道数据时回退卖家闪电标价）。
+        dom_lightning_buy_price = lightning_buy_ranks[0] if lightning_buy_ranks else dom_lightning_price
 
         dom_buy_1st = domestic_ranks[0] if domestic_ranks else (dom_lightning_price or dom_normal_price)
         dom_buy_2nd = domestic_ranks[1] if len(domestic_ranks) >= 2 else None
@@ -645,24 +691,22 @@ def analyze_spu_sourcing(
             except Exception:
                 pass
 
-        # 6) Calculate spreads, profit rate, and opportunity tags
-        best_dom_income = max(
-            [x for x in (dom_lightning_income, dom_normal_income, dom_instant_income) if x is not None],
-            default=None,
-        )
-        # Active buy price depending on mode
+        # 6) 三大价差板块（欧洲/闪电/还价 vs 闪电到手价）+ opportunity tags
+        profit_blocks = compute_profit_blocks({
+            "dom_lightning_income": dom_lightning_income,
+            "eu_buy_price": eu_buy_price,
+            "dom_lightning_buy_price": dom_lightning_buy_price,
+            "bargain_suggest": bargain_info["suggest_price"],
+        })
+        spread = profit_blocks["spread"]
+        profit_pct = profit_blocks["profit_pct"]
+        # 低价信号的参考买入价仍随模式切换。
         if mode == "overseas":
             buy_cost = overseas_price
         elif mode == "bargain":
             buy_cost = bargain_info["suggest_price"]
         else:
             buy_cost = dom_normal_price or dom_buy_1st
-
-        spread = None
-        profit_pct = None
-        if buy_cost and best_dom_income:
-            spread = round(best_dom_income - buy_cost, 2)
-            profit_pct = round(spread / buy_cost * 100.0, 2)
 
         lightning_normal_gap = None
         if dom_lightning_price and dom_normal_price:
@@ -722,8 +766,16 @@ def analyze_spu_sourcing(
             "dom_buy_3rd": dom_buy_3rd,
             "domestic_stock": domestic_stock,
             "next_price_jump": next_price_jump,
+            "eu_buy_price": eu_buy_price,
+            "dom_lightning_buy_price": dom_lightning_buy_price,
             "spread": spread,
             "profit_pct": profit_pct,
+            "eu_spread": profit_blocks["eu_spread"],
+            "eu_profit_pct": profit_blocks["eu_profit_pct"],
+            "lightning_spread": profit_blocks["lightning_spread"],
+            "lightning_profit_pct": profit_blocks["lightning_profit_pct"],
+            "bargain_spread": profit_blocks["bargain_spread"],
+            "bargain_profit_pct": profit_blocks["bargain_profit_pct"],
             "lightning_normal_gap": lightning_normal_gap,
             "size_dip_gap": size_dip_gap,
             "sold_count": sold_count,

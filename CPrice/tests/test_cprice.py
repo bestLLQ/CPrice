@@ -903,3 +903,121 @@ def test_analyze_spu_sourcing_caches_bargain_list_and_history(monkeypatch):
     detail = sourcing.fetch_sold_history_detail(999, limit=100, history_day=180)
     assert len(detail["records"]) == 1
     assert calls["last_sold_list"] == 1
+
+
+def test_compute_profit_blocks_three_sections():
+    from backend.sourcing import compute_profit_blocks
+
+    out = compute_profit_blocks({
+        "dom_lightning_income": 500.0,
+        "eu_buy_price": 400.0,
+        "dom_lightning_buy_price": 450.0,
+        "bargain_suggest": 520.0,
+    })
+    assert out["eu_spread"] == 100.0
+    assert out["eu_profit_pct"] == 25.0
+    assert out["lightning_spread"] == 50.0
+    assert out["lightning_profit_pct"] == round(50.0 / 450.0 * 100, 2)
+    assert out["bargain_spread"] == -20.0
+    assert out["bargain_profit_pct"] == round(-20.0 / 520.0 * 100, 2)
+    # spread / profit_pct keep the best block for legacy filters/sorting.
+    assert out["spread"] == 100.0
+    assert out["profit_pct"] == 25.0
+
+
+def test_compute_profit_blocks_missing_inputs_yield_none():
+    from backend.sourcing import compute_profit_blocks
+
+    out = compute_profit_blocks({"dom_lightning_income": None, "eu_buy_price": 400.0})
+    for key in ("eu_spread", "eu_profit_pct", "lightning_spread", "bargain_spread", "spread", "profit_pct"):
+        assert out[key] is None
+
+    out = compute_profit_blocks({"dom_lightning_income": 500.0})
+    assert out["eu_spread"] is None and out["spread"] is None
+
+    # Only bargain available → max falls back to the bargain block (even negative).
+    out = compute_profit_blocks({"dom_lightning_income": 500.0, "bargain_suggest": 550.0})
+    assert out["bargain_spread"] == -50.0
+    assert out["spread"] == -50.0
+
+
+def test_analyze_spu_sourcing_profit_blocks_europe_and_lightning(monkeypatch):
+    from backend import dewu_bridge, sourcing
+    from dewu572 import api
+
+    sourcing._history_cache.clear()
+
+    monkeypatch.setattr(dewu_bridge, "get_session", lambda: object())
+    monkeypatch.setattr(dewu_bridge, "_extract_channels", lambda sess, spu_id, gap: {
+        "article_number": "ART-2",
+        "sku_table": [
+            {"sku_id": 21, "size": "42.5", "normal_price": 520.0, "normal_income": 480.0,
+             "lightning_price": 540.0, "lightning_income": 500.0},
+        ],
+    })
+    monkeypatch.setattr(api, "detail_v5", lambda sess, spu_id: {"body": {"code": 200, "data": {"detail": {"articleNumber": "ART-2"}}}})
+    monkeypatch.setattr(api, "sku_selector", lambda sess, spu_id, scene="BUY": {
+        "body": {"code": 200, "data": {"skuList": [{"skuId": 21, "skuProp": "42.5"}]}}
+    })
+    monkeypatch.setattr(api, "last_sold_list", lambda sess, spu_id, limit=100, history_day=180: {
+        "body": {"code": 200, "data": {"list": [
+            {"price": 50000, "propertiesValues": "42.5", "skuId": 21, "formatTime": "1小时前"},
+        ]}}
+    })
+    monkeypatch.setattr(api, "buy_layer_multi", lambda sess, sid, spu_id, num=5: {
+        "body": {"code": 200, "data": {"tradeChannelInfoList": [
+            {"tradeType": 3, "tradeDesc": "欧洲直发", "details": [{"price": 40000}, {"price": 42000}]},
+            {"tradeType": 3, "tradeDesc": "全球购·韩国", "details": [{"price": 38000}]},
+            {"tradeType": 2, "tradeDesc": "闪电直发", "details": [{"price": 45000}]},
+            {"tradeType": 0, "tradeDesc": "普通发货", "details": [{"price": 46000}]},
+        ]}}
+    })
+    monkeypatch.setattr(api, "query_sku_price_list", lambda sess, spu_id, sid: {
+        "body": {"code": 200, "data": {"skuPriceList": [
+            {"skuId": 21, "suggestPriceGuideInfoDTO": {"suggestPrice": 52000}},
+        ]}}
+    })
+
+    rows = sourcing.analyze_spu_sourcing(888, {"title": "Blocks"}, max_skus=1)
+    assert len(rows) == 1
+    r = rows[0]
+    # 板块1：欧洲渠道优先于其它海外最低价（380）。
+    assert r["eu_buy_price"] == 400.0
+    assert r["eu_spread"] == 100.0
+    assert r["eu_profit_pct"] == 25.0
+    # 板块2：闪电直发买家渠道最低价。
+    assert r["dom_lightning_buy_price"] == 450.0
+    assert r["lightning_spread"] == 50.0
+    # 板块3：推荐还价 520 vs 闪电到手 500 → 负价差。
+    assert r["bargain_spread"] == -20.0
+    assert r["spread"] == 100.0 and r["profit_pct"] == 25.0
+
+
+def test_fetch_product_pricing_sold_trend_uses_spu_100(monkeypatch):
+    from backend import dewu_bridge
+    from dewu572 import api
+
+    captured = {}
+
+    monkeypatch.setattr(dewu_bridge, "get_session", lambda: object())
+    monkeypatch.setattr(dewu_bridge, "_extract_channels", lambda sess, spu_id, gap: {
+        "normal_price": 500.0, "sku_table": [],
+    })
+    monkeypatch.setattr(api, "detail_v5", lambda sess, spu_id, sku_id=0, property_value_id=0: {
+        "body": {"code": 200, "data": {"detail": {"title": "T", "authPrice": 60000}}}
+    })
+
+    def fake_last_sold(sess, spu_id, **kwargs):
+        captured.update(kwargs)
+        return {"body": {"code": 200, "data": {"list": [
+            {"price": 50000 + i * 100, "formatTime": f"{i}小时前"} for i in range(100)
+        ]}}}
+
+    monkeypatch.setattr(api, "last_sold_list", fake_last_sold)
+
+    out = dewu_bridge.fetch_product_pricing(777, {"propertyValueId": 123, "skuId": 21})
+    # 纯 SPU 维度：limit=100、180 天窗口，且不带 pvId 单尺码过滤。
+    assert captured["limit"] == 100
+    assert captured["history_day"] == 180
+    assert "property_value_id" not in captured
+    assert len(out["trend_points"]) == 100
