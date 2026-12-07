@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 
-from . import prf_unicorn as _P
+from . import bridge as _P
 from .x32 import x32_suffix
 
 _PRF1_CACHE: dict[tuple[bytes, bytes], bytes] = {}

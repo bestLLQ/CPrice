@@ -148,3 +148,103 @@ def test_diagnostics_endpoint_reports_backend():
     if body["healthy"]:
         # 1 KB roundtrip through Unicorn is a few tens of ms at most.
         assert body["roundtrip_ms"] < 2000, body
+
+
+# --- 485 captcha emulation routed through the worker -----------------------
+
+CAPTCHA_IV_VECTORS = [
+    ("8f69cefd-ea7c-4493-9357-912963f631a8", "1266049d9034eeed0a9a4a7eb4c1e15d"),
+    ("64d27285-042e-4392-85fb-bcd77e2ec91d", "b2bb671b5bec0af080cd9345c93bb14b"),
+    ("c121fc1b-abca-4ee3-821d-801305be08d9", "242fd0b8757cbd8b85bdaf677f5ff34c"),
+]
+
+
+def test_worker_captcha_iv_known_vectors(proxy):
+    for uuid_str, expected_hex in CAPTCHA_IV_VECTORS:
+        iv = proxy.captcha_iv(uuid_str)
+        assert iv.hex() == expected_hex, uuid_str
+
+
+def test_worker_captcha_iv_failure_raises(proxy, monkeypatch):
+    # No pure-Python fallback exists for IV emulation: it must raise, never
+    # run Unicorn in the caller's (Windows main) process.
+    def boom(obj):
+        raise RuntimeError("worker unavailable")
+
+    monkeypatch.setattr(proxy, "_call", boom)
+    with pytest.raises(RuntimeError):
+        proxy.captcha_iv(CAPTCHA_IV_VECTORS[0][0])
+
+
+def test_captcha_cipher_matches_worker_prf(proxy):
+    # captcha/_vendor/prf_unicorn and the business worker PRF share the same
+    # native runtime: outputs must be byte-identical so routing is lossless.
+    from captcha._vendor import prf_unicorn as cap_prf
+
+    iv = bytes.fromhex(CAPTCHA_IV_VECTORS[0][1])
+    for size in (8, 16, 64, 300):
+        buf = os.urandom(size - size % 8 or 8)
+        assert cap_prf.compute_keystream(buf, iv, len(buf)) == proxy.compute_keystream(buf, iv, len(buf))
+
+
+def test_bridge_routes_to_worker_on_windows(monkeypatch):
+    from captcha._vendor import bridge
+
+    calls = {}
+
+    class FakePrf:
+        def compute_keystream(self, keybuf, iv16, count):
+            calls["keystream"] = (keybuf, iv16, count)
+            return b"\x01" * count
+
+        def compute_plaintext(self, body, iv16, count):
+            calls["plaintext"] = (body, iv16, count)
+            return b"\x02" * count
+
+        def captcha_iv(self, uuid_str, plaintext=b""):
+            calls["iv"] = (uuid_str, plaintext)
+            return bytes.fromhex(CAPTCHA_IV_VECTORS[0][1])
+
+    class FakeNative:
+        PRF_BACKEND = "unicorn-worker"
+        prf = FakePrf()
+
+    monkeypatch.setattr(bridge, "_IS_WINDOWS", True)
+    monkeypatch.setattr(bridge, "_native", lambda: FakeNative)
+
+    iv = bytes.fromhex(CAPTCHA_IV_VECTORS[0][1])
+    assert bridge.compute_keystream(b"abcdefgh", iv, 8) == b"\x01" * 8
+    assert calls["keystream"] == (b"abcdefgh", iv, 8)
+    assert bridge.compute_plaintext(b"abcdefgh", iv, 8) == b"\x02" * 8
+    assert bridge.iv_for(CAPTCHA_IV_VECTORS[0][0], b"pt") == iv
+    assert calls["iv"] == (CAPTCHA_IV_VECTORS[0][0], b"pt")
+
+
+def test_bridge_windows_without_worker_raises(monkeypatch):
+    from captcha._vendor import bridge
+
+    monkeypatch.setattr(bridge, "_IS_WINDOWS", True)
+    monkeypatch.setattr(bridge, "_native", lambda: None)
+    with pytest.raises(RuntimeError):
+        bridge.compute_keystream(b"abcdefgh", b"\x00" * 16, 8)
+    with pytest.raises(RuntimeError):
+        bridge.iv_for(CAPTCHA_IV_VECTORS[0][0])
+
+
+def test_bridge_inprocess_matches_known_vector(monkeypatch):
+    # Non-Windows path stays in-process and still produces correct IVs.
+    from captcha._vendor import bridge
+
+    monkeypatch.setattr(bridge, "_IS_WINDOWS", False)
+    uuid_str, expected_hex = CAPTCHA_IV_VECTORS[0]
+    assert bridge.iv_for(uuid_str).hex() == expected_hex
+
+
+def test_captcha_envelope_end_to_end():
+    from captcha._vendor.envelope import build_captcha_data
+
+    uuid_str, iv_hex = CAPTCHA_IV_VECTORS[0]
+    data, meta = build_captcha_data(b'{"a":1}', uuid_str=uuid_str)
+    assert meta["uuid"] == uuid_str
+    assert meta["iv"] == iv_hex
+    assert data and meta["md5"]

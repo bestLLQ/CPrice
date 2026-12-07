@@ -105,6 +105,8 @@ hidden += [
     "captcha.page", "captcha.images", "captcha.type3", "captcha.track",
     "captcha.offline_d", "captcha.rotate", "captcha.slide",
     "captcha._vendor", "captcha._vendor.envelope", "captcha._vendor.cipher",
+    "captcha._vendor.bridge", "captcha._vendor.prf_unicorn",
+    "captcha._vendor.dusanwa_iv_emu", "captcha._vendor.x32",
     # PRF backends are imported lazily by dewu572.native.__init__.
     "dewu572.native.dewu_prf_unicorn",
     "dewu572.native.prf_worker",

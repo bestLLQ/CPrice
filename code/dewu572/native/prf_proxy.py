@@ -263,3 +263,21 @@ class WorkerPRF:
             return self._fallback.compute_keystream(keybuf, iv16, count)
 
     compute_ciphertext = compute_keystream
+
+    def captcha_iv(self, uuid_str: str, plaintext: bytes = b"") -> bytes:
+        """dusanwa IV emulation for 485 captcha envelopes.
+
+        There is no pure-Python fallback for this one, so failures raise
+        instead of degrading: running IVEmu in the Windows main process is
+        exactly the access-violation crash we are isolating against.
+        """
+        try:
+            return self._call({
+                "op": "captcha_iv",
+                "uuid": uuid_str,
+                "pt": _b64e(plaintext),
+            })
+        except Exception:  # noqa: BLE001
+            self._degrades()
+            logger.warning("captcha IV worker call failed", exc_info=True)
+            raise

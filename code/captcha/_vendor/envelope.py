@@ -11,11 +11,8 @@ META_FMT = "param\x1f%s\x1eversion\x1f1\x1eplatform\x1fandroid\x1eec\x1f1"
 
 
 def iv_for(uuid_str: str, plaintext: bytes = b"") -> bytes:
-    from .dusanwa_iv_emu import iv_for as _iv_for
-    iv = _iv_for(uuid_str, plaintext)
-    if iv is None:
-        raise RuntimeError("IV 仿真失败: captcha/_vendor/resources/runtime_dump 不完整")
-    return iv
+    from .bridge import iv_for as _iv_for
+    return _iv_for(uuid_str, plaintext)
 
 
 def build_captcha_data(plaintext: bytes, uuid_str: str | None = None,

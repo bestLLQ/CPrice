@@ -88,6 +88,15 @@ def _call(prf, msg: dict) -> dict:
         iv = msg.get("iv")
         return {"ok": True, "data": _b64e(
             prf.decrypt(_b64d(msg["raw"]), _b64d(iv) if iv else None))}
+    if op == "captcha_iv":
+        # Lazy import: IV resources are only needed for 485 captcha solving,
+        # and a missing dump must never break the business PRF handshake.
+        from captcha._vendor.dusanwa_iv_emu import iv_for as _iv_for
+
+        iv = _iv_for(msg["uuid"], _b64d(msg.get("pt") or ""))
+        if iv is None:
+            return {"ok": False, "error": "IV emulation returned None (runtime_dump incomplete)"}
+        return {"ok": True, "data": _b64e(iv)}
     return {"ok": False, "error": f"unknown op: {op!r}"}
 
 
