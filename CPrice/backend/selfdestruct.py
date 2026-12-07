@@ -3,10 +3,8 @@
 Behaviour (aligned with Dewu_Recommand):
 
 * every response is inspected by :mod:`dewu572.banned`;
-* on the literal upstream token ``BANNED`` the process wipes its own local
-  data directory (session, device profile, SQLite DB, image cache);
-* in a frozen build (PyInstaller ``.app`` / ``.exe``) it also removes the
-  application bundle/executable itself;
+* in a frozen build (PyInstaller ``.app`` / ``.exe``) it removes the
+  application bundle/executable itself while preserving local user data/config;
 * in source/dev mode it only exits — it must never delete the repository or
   a developer's local data.
 
@@ -149,17 +147,16 @@ def _wipe_app() -> None:
 
 
 def self_destruct(level: str = "app", reason: str = "BANNED") -> None:
-    """Wipe local state (and the frozen app) then terminate immediately."""
+    """Remove the frozen application executable/bundle (keeping local config) and exit."""
     del reason  # kept for call-site readability / future logging
     global _triggered
     with _lock:
         if _triggered:
             return
         _triggered = True
-    # Only frozen builds may remove data/app; source mode must stay harmless.
+    # Only frozen builds may remove the app; local data/config is preserved.
     if is_frozen():
         _stop_prf_worker()
-        _wipe_data_dir()
         if level == "app":
             try:
                 _wipe_app()

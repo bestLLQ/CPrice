@@ -81,7 +81,7 @@ def test_dev_mode_self_destruct_never_deletes_files(monkeypatch, tmp_path):
     assert exits == [0]
 
 
-def test_frozen_self_destruct_wipes_data_and_bundle(monkeypatch, tmp_path):
+def test_frozen_self_destruct_wipes_bundle_and_keeps_data(monkeypatch, tmp_path):
     from backend import selfdestruct
 
     data = tmp_path / "data"
@@ -107,7 +107,9 @@ def test_frozen_self_destruct_wipes_data_and_bundle(monkeypatch, tmp_path):
 
     selfdestruct.self_destruct(level="app")
 
-    assert not data.exists()
+    assert data.exists()
+    assert (data / "session.json").exists()
+    assert (data / "cprice.db").exists()
     assert not app_dir.exists()
     assert exits == [0]
 
