@@ -17,6 +17,7 @@ import argparse
 import base64
 import gzip
 import json
+import logging
 import os
 import re
 import secrets
@@ -47,6 +48,8 @@ from dewu572.crypto.resp import decrypt_response  # noqa: E402
 from dewu572.crypto.sign import NEWSIGN_KEY, make_new_sign  # noqa: E402
 from dewu572.device import new_adi, new_ltk, new_shumeiid, new_skc  # noqa: E402
 from dewu572.native import encrypt, x32_suffix  # noqa: E402
+
+logger = logging.getLogger("cprice.captcha.login")
 
 BASE = "https://app.dewu.com"
 SEND_PATH = "/api/v1/app/user/ice/user/sendCaptcha"
@@ -397,22 +400,71 @@ def solve_485(sid, ident, ident_profile, vlm_config=None, vlm_mode="auto"):
         "lism": "0", "lisr": "0", "lish": "0", "bssm": "",
         "dtu": "myapp", "lang": "zh", "platform": "android",
     }
-    resp, _info = app_call(sid, ident["sk"], dev, type_value="0",
-                           ua=headers_for(ident, "", "1,adwx")["User-Agent"])
+    from captcha.errors import CaptchaError, ChallengeExpired
+    from captcha.models import unwrap_response
+
+    ua = headers_for(ident, "", "1,adwx")["User-Agent"]
+
+    def _fetch():
+        resp, _info = app_call(sid, ident["sk"], dev, type_value="0", ua=ua)
+        if resp.get("code") != 1:
+            logger.warning("登录 485 app_call 失败: %s",
+                           json.dumps(resp, ensure_ascii=False)[:200])
+        return resp
+
+    resp = _fetch()
     if resp.get("code") != 1:
         return {"ok": False, "resp": resp}
-    ch = parse_challenge(resp)
     if vlm_config is None:
         path = local_config_path()
         vlm_config = VlmConfig.from_env(config_path=path if path.is_file() else None)
-    result = solve_challenge(
-        ch, sk=ident["sk"], device=dev, submit=True,
-        workdir=captcha_runs_dir() / ("login_" + time.strftime("%H%M%S")),
-        vlm_mode=vlm_mode,
-        vlm_config=vlm_config,
-    )
-    return {"ok": verify_succeeded(result.response or {}),
-            "type": ch.type, "verify": result.response}
+    base = captcha_runs_dir() / ("login_" + time.strftime("%H%M%S"))
+    vr, ctype = {}, None
+    # 实测：每个会话第一次 app_verify 固定回「请求异常，请重新校验」并下发新题，
+    # 需在同一 session 内继续作答，固定最多 3 次。
+    for attempt in range(1, 4):
+        try:
+            ch = parse_challenge(resp)
+        except ChallengeExpired:
+            logger.info("登录 485 题目已过期，重新拉题 (第%d/3次)", attempt)
+            resp = _fetch()
+            if resp.get("code") != 1:
+                break
+            continue
+        ctype = ch.type
+        result = solve_challenge(
+            ch, sk=ident["sk"], device=dev, submit=True,
+            workdir=base / f"a{attempt}",
+            vlm_mode=vlm_mode,
+            vlm_config=vlm_config,
+        )
+        vr = result.response or {}
+        ok = verify_succeeded(vr)
+        logger.info("登录 485 verify %s 第%d/3次 code=%s msg=%s",
+                    "通过" if ok else "未通过", attempt, vr.get("code"), vr.get("msg"))
+        if ok:
+            return {"ok": True, "type": ctype, "verify": vr}
+        msg = str(vr.get("msg") or "")
+        if "存在异常" in msg:
+            logger.warning("登录 485 触发风控话术（%s），停止重试", msg)
+            break
+        if vr.get("code") == 0 and ("过期" in msg or "expired" in msg.lower()):
+            resp = _fetch()
+            if resp.get("code") != 1:
+                break
+            continue
+        try:
+            nd = unwrap_response(vr)
+        except CaptchaError:
+            nd = None
+        if isinstance(nd, dict) and (nd.get("bgImage") or nd.get("image")
+                                     or nd.get("bgList")):
+            logger.info("登录 485 服务端下发新题，同会话继续作答(no=%s)", nd.get("no"))
+            nd.setdefault("sessionId", sid)
+            resp = {"code": 1, "data": nd}
+            continue
+        break
+    return {"ok": False, "type": ctype, "verify": vr}
 
 
 def extract_sid(obj):

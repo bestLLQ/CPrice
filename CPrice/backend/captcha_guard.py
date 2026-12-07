@@ -107,7 +107,8 @@ def solve_business_485(body: dict[str, Any], sk: str = "", ua: str = "") -> dict
     import login572
     from captcha.api import app_call
     from captcha.flow import solve_challenge
-    from captcha.models import parse_challenge, verify_succeeded
+    from captcha.errors import CaptchaError, ChallengeExpired
+    from captcha.models import parse_challenge, unwrap_response, verify_succeeded
 
     sid = login572.extract_sid(body)
     if not sid:
@@ -129,27 +130,78 @@ def solve_business_485(body: dict[str, Any], sk: str = "", ua: str = "") -> dict
         ua = login572.android_ua(st)
     data = body.get("data") or {}
     cfg = effective_vlm_config()
+    base_no = str(data.get("no") or "1")
+    type_value = str(data.get("type") or "0")
     logger.info("485 过码开始 sid=%s… deepseek=%s", str(sid)[:12],
                 (cfg.model if cfg else "未配置"))
-    resp, _info = app_call(sid, sk, dev,
-                           no=str(data.get("no") or "1"),
-                           type_value=str(data.get("type") or "0"), ua=ua)
+
+    def _fetch() -> dict:
+        resp, _info = app_call(sid, sk, dev, no=base_no,
+                               type_value=type_value, ua=ua)
+        if resp.get("code") != 1:
+            logger.warning("485 app_call 失败: %s",
+                           json.dumps(resp, ensure_ascii=False)[:200])
+        return resp
+
+    resp = _fetch()
     if resp.get("code") != 1:
-        logger.warning("485 app_call 失败: %s", json.dumps(resp, ensure_ascii=False)[:200])
         return {"ok": False, "error": "拉取验证码失败", "resp": resp}
-    ch = parse_challenge(resp)
-    logger.info("485 题型 type=%s(%s)", ch.type, ch.type_name)
-    workdir = _runs_dir() / ("biz_" + time.strftime("%Y%m%d_%H%M%S"))
-    result = solve_challenge(
-        ch, sk=sk, device=dev, submit=True,
-        user_id=str(st.get("user_id") or ""),
-        workdir=workdir, vlm_mode="auto", vlm_config=cfg,
-    )
-    vr = result.response or {}
-    ok = verify_succeeded(vr)
-    logger.info("485 verify %s type=%s code=%s msg=%s",
-                "通过" if ok else "未通过", ch.type, vr.get("code"), vr.get("msg"))
-    return {"ok": ok, "type": ch.type, "verify": vr, "workdir": str(workdir)}
+    base = _runs_dir() / ("biz_" + time.strftime("%Y%m%d_%H%M%S"))
+    workdir = base
+    vr: dict[str, Any] = {}
+    ctype: int | None = None
+    # 实测：每个会话第一次 app_verify 固定回「请求异常，请重新校验」并下发新题，
+    # 必须在同一 session 内继续作答（最多 MAX_ATTEMPTS 次），而不是失败即放弃。
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            ch = parse_challenge(resp)
+        except ChallengeExpired:
+            logger.info("485 题目已过期，同会话重新拉题 (第%d/%d次)",
+                        attempt, MAX_ATTEMPTS)
+            resp = _fetch()
+            if resp.get("code") != 1:
+                break
+            continue
+        ctype = ch.type
+        logger.info("485 题型 type=%s(%s) 第%d/%d次", ch.type, ch.type_name,
+                    attempt, MAX_ATTEMPTS)
+        workdir = base / f"a{attempt}"
+        result = solve_challenge(
+            ch, sk=sk, device=dev, submit=True,
+            user_id=str(st.get("user_id") or ""),
+            workdir=workdir, vlm_mode="auto", vlm_config=cfg,
+        )
+        vr = result.response or {}
+        ok = verify_succeeded(vr)
+        logger.info("485 verify %s 第%d/%d次 code=%s msg=%s",
+                    "通过" if ok else "未通过", attempt, MAX_ATTEMPTS,
+                    vr.get("code"), vr.get("msg"))
+        if ok:
+            return {"ok": True, "type": ctype, "verify": vr,
+                    "workdir": str(workdir)}
+        msg = str(vr.get("msg") or "")
+        if "存在异常" in msg:
+            logger.warning("485 触发风控话术（%s），停止重试", msg)
+            break
+        if vr.get("code") == 0 and ("过期" in msg or "expired" in msg.lower()):
+            logger.info("485 会话已过期，同会话重新拉题")
+            resp = _fetch()
+            if resp.get("code") != 1:
+                break
+            continue
+        # 失败响应里若带新题（bgImage/image/bgList 全换），同 session 续答。
+        try:
+            nd = unwrap_response(vr)
+        except CaptchaError:
+            nd = None
+        if isinstance(nd, dict) and (nd.get("bgImage") or nd.get("image")
+                                     or nd.get("bgList")):
+            logger.info("485 服务端下发新题，同会话继续作答(no=%s)", nd.get("no"))
+            nd.setdefault("sessionId", sid)
+            resp = {"code": 1, "data": nd}
+            continue
+        break
+    return {"ok": False, "type": ctype, "verify": vr, "workdir": str(workdir)}
 
 
 def recover_business(session, body: dict[str, Any]) -> bool:
