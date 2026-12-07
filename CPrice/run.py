@@ -246,6 +246,26 @@ def main() -> int:
     if os.name == "nt":
         threading.Thread(target=_warmup_prf, name="prf-warmup", daemon=True).start()
 
+    # 485 过码浏览器：有系统 Edge/Chrome 就零下载；都没有才后台下载 chromium
+    # 到 AppData 持久化目录（不阻塞启动）。
+    def _prefetch_browser() -> None:
+        try:
+            from backend.paths import code_572_dir
+
+            code_dir = str(code_572_dir())
+            if code_dir not in sys.path:
+                sys.path.insert(0, code_dir)
+            from captcha.page import prefetch_browser
+
+            prefetch_browser()
+        except Exception:  # noqa: BLE001 - prefetch is best effort
+            import logging
+
+            logging.getLogger("cprice.captcha").warning(
+                "浏览器预取失败（首次过码时会重试）", exc_info=True)
+
+    threading.Thread(target=_prefetch_browser, name="browser-prefetch", daemon=True).start()
+
     if os.environ.get("CPRICE_HEADLESS") == "1":
         print(f"CPrice running at {url}")
         try:

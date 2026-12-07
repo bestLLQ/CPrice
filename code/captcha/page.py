@@ -25,6 +25,8 @@ logger = logging.getLogger("cprice.captcha")
 
 _BROWSER_LOCK = threading.Lock()
 _BROWSER_READY = False
+_DOWNLOAD_LOCK = threading.Lock()
+_DOWNLOAD_THREAD: threading.Thread | None = None
 
 
 def _default_browsers_dir() -> Path:
@@ -32,6 +34,8 @@ def _default_browsers_dir() -> Path:
 
     故意不读 PLAYWRIGHT_BROWSERS_PATH：冻结版下该 env 被 PyInstaller hook
     指到 _MEIPASS 临时目录，读它会把"默认目录"也解析成临时目录。
+    AppData（Windows）/ ~/Library/Caches（macOS）都是持久化目录，
+    下载一次后升级安装包无需重新下载。
     """
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Caches" / "ms-playwright"
@@ -39,25 +43,6 @@ def _default_browsers_dir() -> Path:
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         return Path(base) / "ms-playwright"
     return Path.home() / ".cache" / "ms-playwright"
-
-
-def _bundled_browsers_dir() -> Path | None:
-    """安装包内嵌的浏览器目录（build.spec 随包携带 playwright_browsers/）。
-
-    - Windows onefile / 普通 onedir：``_MEIPASS/playwright_browsers``；
-    - macOS .app：浏览器在 ``Contents/Resources/playwright_browsers``
-      （不能进 datas，PyInstaller 重签名会破坏 Chromium 的 Framework 结构，
-      由 build.spec 在 BUNDLE 之后原样拷贝），即 ``_MEIPASS/../Resources``。
-    """
-    base = getattr(sys, "_MEIPASS", None)
-    if not base:
-        return None
-    root = Path(base)
-    for cand in (root / "playwright_browsers",
-                 root.parent / "Resources" / "playwright_browsers"):
-        if cand.is_dir():
-            return cand
-    return None
 
 
 def _has_chromium(root: Path) -> bool:
@@ -78,62 +63,148 @@ def _driver_cli() -> tuple[str, str, dict]:
     return str(exe), "", env
 
 
-def _ensure_browser() -> None:
-    """保证 chromium 可用：修正冻结版浏览器路径，缺失时自动下载一次。
+def _system_browser_candidates() -> list[tuple[str, str]]:
+    """系统已装的 Edge / Chrome（Windows 优先 Edge，macOS 优先 Chrome）。
 
-    PyInstaller 的 playwright hook 会把 PLAYWRIGHT_BROWSERS_PATH 指到
-    ``_MEIPASS/playwright/driver/package/.local-browsers``（临时解包目录，
-    里面根本没有浏览器）。这里改成系统缓存目录；没有就调 playwright
-    自带 CLI 自动 ``install chromium``，全程写日志。
+    返回 (channel, executable) 列表；channel 用于 playwright launch，
+    让 playwright 按对应品牌调整启动参数。安装包只带 driver 不带浏览器，
+    绝大多数 Windows 机器自带 Edge，可以直接零下载过码。
+    """
+    out: list[tuple[str, str]] = []
+    if os.name == "nt":
+        # os.path 而非 pathlib：跨平台单测里 WindowsPath 无法在 POSIX 实例化。
+        pf = os.environ.get("PROGRAMFILES") or r"C:\Program Files"
+        pf86 = os.environ.get("PROGRAMFILES(X86)") or r"C:\Program Files (x86)"
+        local = os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local")
+        for channel, paths in (
+            ("msedge", (
+                os.path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"),
+                os.path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"),
+                os.path.join(local, "Microsoft", "Edge", "Application", "msedge.exe"),
+            )),
+            ("chrome", (
+                os.path.join(pf, "Google", "Chrome", "Application", "chrome.exe"),
+                os.path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"),
+                os.path.join(local, "Google", "Chrome", "Application", "chrome.exe"),
+            )),
+        ):
+            for exe in paths:
+                if os.path.isfile(exe):
+                    out.append((channel, exe))
+                    break
+    elif sys.platform == "darwin":
+        for channel, exe in (
+            ("chrome", Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")),
+            ("msedge", Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge")),
+        ):
+            if exe.is_file():
+                out.append((channel, str(exe)))
+    else:
+        import shutil as _shutil
+
+        for channel, names in (("chrome", ("google-chrome", "google-chrome-stable")),
+                               ("msedge", ("microsoft-edge", "microsoft-edge-stable"))):
+            for name in names:
+                found = _shutil.which(name)
+                if found:
+                    out.append((channel, found))
+                    break
+    return out
+
+
+def _install_chromium(dest: Path) -> None:
+    """用 playwright 自带 node CLI 下载 chromium 到持久化目录（阻塞）。"""
+    try:
+        node, cli, env = _driver_cli()
+    except Exception as exc:
+        raise PageBridgeError(
+            f"playwright 驱动不可用: {exc}；请手动执行 python -m playwright install chromium"
+        ) from exc
+    env = dict(env)
+    env["PLAYWRIGHT_BROWSERS_PATH"] = str(dest)
+    cmd = [node] + ([cli] if cli else []) + ["install", "chromium"]
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    logger.warning("未找到 Edge/Chrome/chromium，开始后台下载（playwright install chromium -> %s）", dest)
+    try:
+        r = subprocess.run(cmd, env=env, capture_output=True, timeout=900, **kwargs)
+    except Exception as exc:
+        raise PageBridgeError(
+            f"chromium 自动下载失败: {exc}；请手动执行 python -m playwright install chromium"
+        ) from exc
+    if r.returncode != 0 or not _has_chromium(dest):
+        tail = (r.stderr or r.stdout or b"").decode("utf-8", "replace")[-300:]
+        raise PageBridgeError(
+            "chromium 自动下载失败（网络/代理？）：" + tail
+            + "；请手动执行 python -m playwright install chromium")
+    logger.info("chromium 下载完成 -> %s", dest)
+
+
+def _download_worker(dest: Path) -> None:
+    global _BROWSER_READY
+    try:
+        _install_chromium(dest)
+        _BROWSER_READY = True
+    except Exception:  # noqa: BLE001 - 后台失败只记日志，下次过码时同步重试
+        logger.warning("chromium 后台下载失败（下次 485 过码时会重试）", exc_info=True)
+
+
+def prefetch_browser() -> None:
+    """应用启动时调用：没有系统 Edge/Chrome 且无缓存时，后台线程下载 chromium。
+
+    绝不阻塞启动；有系统浏览器时什么都不做（零下载）。
+    """
+    global _DOWNLOAD_THREAD
+    if _BROWSER_READY or _system_browser_candidates():
+        return
+    default = _default_browsers_dir()
+    if _has_chromium(default):
+        return
+    with _DOWNLOAD_LOCK:
+        if _DOWNLOAD_THREAD is not None and _DOWNLOAD_THREAD.is_alive():
+            return
+        _DOWNLOAD_THREAD = threading.Thread(
+            target=_download_worker, args=(default,), name="chromium-download", daemon=True)
+        _DOWNLOAD_THREAD.start()
+
+
+def _ensure_browser(prefer_chromium: bool = False) -> dict:
+    """决定本次 launch 用什么浏览器，返回附加 launch kwargs。
+
+    优先级：
+    1. 系统 Edge / Chrome（channel + executable_path，零下载）；
+    2. 已缓存的 chromium（AppData 持久化目录）；
+    3. 都没有：等后台下载完成；无后台任务则同步下载一次。
+
+    prefer_chromium=True 跳过系统浏览器（系统浏览器 launch 失败后的兜底）。
     """
     global _BROWSER_READY
-    if _BROWSER_READY:
-        return
     with _BROWSER_LOCK:
-        if _BROWSER_READY:
-            return
-        current = Path(os.environ.get("PLAYWRIGHT_BROWSERS_PATH", "") or ".")
-        bundled = _bundled_browsers_dir()
-        if bundled is not None and _has_chromium(bundled):
-            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(bundled)
-            logger.info("playwright 浏览器目录 -> 安装包内嵌 %s", bundled)
-            _BROWSER_READY = True
-            return
+        candidates = [] if prefer_chromium else _system_browser_candidates()
+        if candidates:
+            channel, exe = candidates[0]
+            if not _BROWSER_READY:
+                logger.info("playwright 浏览器 -> 系统 %s: %s", channel, exe)
+                _BROWSER_READY = True
+            # 系统浏览器与 playwright 缓存无关，清掉 hook 注入的临时目录。
+            os.environ.pop("PLAYWRIGHT_BROWSERS_PATH", None)
+            return {"channel": channel, "executable_path": str(exe)}
+
         default = _default_browsers_dir()
-        if _has_chromium(current):
-            _BROWSER_READY = True
-            return
-        if _has_chromium(default):
-            os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(default)
-            logger.info("playwright 浏览器目录 -> %s", default)
-            _BROWSER_READY = True
-            return
-        # 两处都没有：用 playwright 自带 node CLI 下载到系统缓存目录。
+        if not _has_chromium(default):
+            thread = _DOWNLOAD_THREAD
+            if thread is not None and thread.is_alive():
+                logger.info("等待 chromium 后台下载完成…")
+                thread.join(timeout=900)
+            if not _has_chromium(default):
+                _install_chromium(default)
         os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(default)
-        logger.warning("未找到 chromium，开始自动下载（playwright install chromium -> %s）", default)
-        try:
-            node, cli, env = _driver_cli()
-        except Exception as exc:
-            raise PageBridgeError(
-                f"playwright 驱动不可用: {exc}；请手动执行 python -m playwright install chromium"
-            ) from exc
-        cmd = [node] + ([cli] if cli else []) + ["install", "chromium"]
-        kwargs = {}
-        if os.name == "nt":
-            kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
-        try:
-            r = subprocess.run(cmd, env=env, capture_output=True, timeout=900, **kwargs)
-        except Exception as exc:
-            raise PageBridgeError(
-                f"chromium 自动下载失败: {exc}；请手动执行 python -m playwright install chromium"
-            ) from exc
-        if r.returncode != 0 or not _has_chromium(default):
-            tail = (r.stderr or r.stdout or b"").decode("utf-8", "replace")[-300:]
-            raise PageBridgeError(
-                "chromium 自动下载失败（网络/代理？）：" + tail
-                + "；请手动执行 python -m playwright install chromium")
-        logger.info("chromium 下载完成 -> %s", default)
+        if not _BROWSER_READY:
+            logger.info("playwright 浏览器目录 -> %s", default)
         _BROWSER_READY = True
+        return {}
+
 
 _ENV_SHIM = r"""
 (function(){
@@ -404,13 +475,24 @@ class CaptchaPage:
             from playwright.sync_api import sync_playwright
         except Exception as exc:
             raise PageBridgeError("需要 playwright：python -m playwright install chromium") from exc
-        _ensure_browser()
+        extra_launch = _ensure_browser()
         self._pw = sync_playwright().start()
         try:
             launch_kwargs = {"headless": self.headless, "args": ["--no-sandbox"]}
             if self.proxy:
                 launch_kwargs["proxy"] = {"server": self.proxy}
-            self._browser = self._pw.chromium.launch(**launch_kwargs)
+            launch_kwargs.update(extra_launch)
+            try:
+                self._browser = self._pw.chromium.launch(**launch_kwargs)
+            except Exception:
+                if not extra_launch:
+                    raise
+                # 系统 Edge/Chrome 版本过老或损坏：回退到缓存/下载 chromium。
+                logger.warning("系统浏览器启动失败，回退 chromium", exc_info=True)
+                for key in ("channel", "executable_path"):
+                    launch_kwargs.pop(key, None)
+                _ensure_browser(prefer_chromium=True)
+                self._browser = self._pw.chromium.launch(**launch_kwargs)
             self._ctx = self._browser.new_context(
                 viewport={"width": self.viewport[0], "height": self.viewport[1]},
                 device_scale_factor=self.dsf,
