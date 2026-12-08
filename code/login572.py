@@ -70,6 +70,15 @@ def default_data_dir():
 
 VERSION = "5.72.0"
 APP_BUILD = "5.72.0.10"
+# captcha SDK 上报的 bav 独立于业务版本：所有实弹通过样本（登录 type5、
+# 业务旋转 type2、11-02 批量实验）bav 一律 5.83.0；传业务 5.72.0 会被
+# 风控判「校验失败」。此处必须与 captcha/constants.APP_VERSION 保持一致。
+CAPTCHA_BAV = "5.83.0"
+# 已实弹验证的 captcha dss 基线（真机抓包值）。dss 决定验证码页面
+# viewport/dsf 与拖动距离映射，不能直接用画像的 dpi/160 密度：
+# KB2000 420dpi -> 2.625 会得到 411x914 viewport，旋转/滑块角度→CSS
+# 位移映射与已验证的 360x800(dss 3.0) 不同，导致答案系统性被判错。
+CAPTCHA_DSS_BASELINE = {"KB2000": "1080,2400,3.0"}
 USERNAME_KEY = b"mobile0123456789"
 ALT = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
@@ -167,6 +176,14 @@ def captcha_screen(profile):
         density = round(float(profile["screen_dpi"]) / 160.0, 3)
     return "%d,%d,%s" % (
         int(profile["screen_width"]), int(profile["screen_height"]), density)
+
+
+def captcha_dss(profile):
+    """captcha 专用 dss：优先实弹验证基线，未实测机型回退画像密度。"""
+    baseline = CAPTCHA_DSS_BASELINE.get(str(profile.get("device_trait") or ""))
+    if baseline:
+        return baseline
+    return captcha_screen(profile)
 
 
 def new_identity(profile):
@@ -392,8 +409,8 @@ def solve_485(sid, ident, ident_profile, vlm_config=None, vlm_mode="auto"):
 
     soc = str(_profile_required(ident_profile, "soc"))
     dev = {
-        "a": "1", "bcn": "dewu", "dss": captcha_screen(ident_profile),
-        "bav": VERSION, "bcv": "1.3.1.250613", "webp": "1",
+        "a": "1", "bcn": "dewu", "dss": captcha_dss(ident_profile),
+        "bav": CAPTCHA_BAV, "bcv": "1.3.1.250613", "webp": "1",
         "dme": ident["device_trait"], "dbra": ident["device_brand"],
         "nabi": "arm64-v8a", "dhw": hardware_hint(soc), "dsb": "4296",
         "iaid": ident["uuid"], "mf": "3,1,0,0",
@@ -432,12 +449,26 @@ def solve_485(sid, ident, ident_profile, vlm_config=None, vlm_mode="auto"):
                 break
             continue
         ctype = ch.type
+        workdir = base / f"a{attempt}"
+        logger.info("登录 485 题型 type=%s(%s) 第%d/3次 bav=%s dss=%s",
+                    ch.type, ch.type_name, attempt, dev["bav"], dev["dss"])
         result = solve_challenge(
             ch, sk=ident["sk"], device=dev, submit=True,
-            workdir=base / f"a{attempt}",
+            workdir=workdir,
             vlm_mode=vlm_mode,
             vlm_config=vlm_config,
         )
+        try:
+            workdir.mkdir(parents=True, exist_ok=True)
+            (workdir / "result.json").write_text(
+                json.dumps(result.public(full_d=True), ensure_ascii=False,
+                           indent=2), encoding="utf-8")
+        except Exception as exc:
+            logger.warning("登录 485 result.json 落盘失败: %s", exc)
+        page = getattr(result, "page", None) or {}
+        logger.info("登录 485 解答 type=%s solution=%s d_source=%s d_len=%s",
+                    ch.type, json.dumps(result.solution, ensure_ascii=False),
+                    page.get("d_source"), getattr(result, "d_len", None))
         vr = result.response or {}
         ok = verify_succeeded(vr)
         logger.info("登录 485 verify %s 第%d/3次 code=%s msg=%s",

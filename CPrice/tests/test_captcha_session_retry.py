@@ -40,21 +40,24 @@ def _setup(monkeypatch, tmp_path, verify_responses):
     import login572
     from backend import captcha_guard
 
-    calls = {"app_call": [], "solve": []}
+    calls = {"app_call": [], "solve": [], "dev": []}
 
     def fake_app_call(sid, sk, dev, **kw):
         calls["app_call"].append(kw)
+        calls["dev"].append(dict(dev))
         return _call_resp(no=kw.get("no", "1"), tag=f"call{len(calls['app_call'])}"), {}
 
     def fake_solve(ch, **kw):
         calls["solve"].append(ch)
-        return SimpleNamespace(response=verify_responses.pop(0), type=ch.type)
+        calls["dev"].append(dict(kw.get("device") or {}))
+        return SimpleNamespace(response=verify_responses.pop(0), type=ch.type,
+                               solution={}, d_len=0, page={})
 
     monkeypatch.setattr(api, "app_call", fake_app_call)
     monkeypatch.setattr(flow, "solve_challenge", fake_solve)
     monkeypatch.setattr(login572, "load_state",
                         lambda *_a, **_k: {"uuid": "u" * 32, "sk": "sk-x", "user_id": 1})
-    monkeypatch.setattr(login572, "captcha_screen", lambda *_a: "1080,2400,3.0")
+    monkeypatch.setattr(login572, "captcha_dss", lambda *_a: "1080,2400,3.0")
     monkeypatch.setattr(login572, "hardware_hint", lambda *_a: "hint")
     monkeypatch.setattr(login572, "android_ua", lambda *_a: "ua-test")
     monkeypatch.setattr(captcha_guard, "_identity", lambda: (
@@ -81,6 +84,31 @@ def test_business_first_reject_then_new_challenge_passes(monkeypatch, tmp_path):
     assert calls["solve"][1].no == "2"
     assert calls["solve"][1].session_id == "sid-abc"
     assert Path(out["workdir"]).name == "a2"
+
+
+def test_business_dev_matches_proven_baseline(monkeypatch, tmp_path):
+    """bav/dss 必须与全部实弹成功样本一致，不能回退到业务版本/画像密度。"""
+    guard, calls = _setup(monkeypatch, tmp_path, [
+        {"code": 1, "msg": "验证成功"},
+    ])
+    out = guard.solve_business_485(dict(_BODY), sk="sk-x", ua="ua-test")
+    assert out["ok"] is True
+    assert calls["dev"], "应记录到 dev 参数"
+    for dev in calls["dev"]:
+        assert dev["bav"] == "5.83.0"
+        assert dev["dss"] == "1080,2400,3.0"
+
+
+def test_captcha_dss_kb2000_baseline():
+    """KB2000 画像密度 2.625 会改 viewport 导致答案被判错，须用实弹基线 3.0。"""
+    import login572
+
+    prof = {"device_trait": "KB2000", "screen_width": 1080,
+            "screen_height": 2400, "screen_dpi": 420, "screen_density": 2.625}
+    assert login572.captcha_dss(prof) == "1080,2400,3.0"
+    assert login572.captcha_screen(prof) == "1080,2400,2.625"
+    other = dict(prof, device_trait="Pixel 8")
+    assert login572.captcha_dss(other) == "1080,2400,2.625"
 
 
 def test_business_caps_at_three_verifies(monkeypatch, tmp_path):
@@ -139,10 +167,11 @@ def test_login_first_reject_then_new_challenge_passes(monkeypatch, tmp_path):
     import captcha.flow as flow
     import login572
 
-    calls = {"app_call": 0, "solve": []}
+    calls = {"app_call": 0, "solve": [], "dev": []}
 
     def fake_app_call(sid, sk, dev, **kw):
         calls["app_call"] += 1
+        calls["dev"].append(dict(dev))
         return _call_resp(tag=f"call{calls['app_call']}"), {}
 
     responses = [
@@ -152,11 +181,14 @@ def test_login_first_reject_then_new_challenge_passes(monkeypatch, tmp_path):
 
     def fake_solve(ch, **kw):
         calls["solve"].append(ch)
-        return SimpleNamespace(response=responses.pop(0), type=ch.type)
+        calls["dev"].append(dict(kw.get("device") or {}))
+        return SimpleNamespace(response=responses.pop(0), type=ch.type,
+                               solution={}, d_len=0, page={},
+                               public=lambda **_k: {})
 
     monkeypatch.setattr(api, "app_call", fake_app_call)
     monkeypatch.setattr(flow, "solve_challenge", fake_solve)
-    monkeypatch.setattr(login572, "captcha_screen", lambda *_a: "1080,2400,3.0")
+    monkeypatch.setattr(login572, "captcha_dss", lambda *_a: "1080,2400,3.0")
     monkeypatch.setattr(login572, "hardware_hint", lambda *_a: "hint")
     monkeypatch.setattr(login572, "headers_for", lambda *_a, **_k: {"User-Agent": "ua"})
     monkeypatch.setattr(login572, "captcha_runs_dir", lambda: tmp_path)
@@ -169,3 +201,6 @@ def test_login_first_reject_then_new_challenge_passes(monkeypatch, tmp_path):
     assert calls["app_call"] == 1
     assert len(calls["solve"]) == 2
     assert calls["solve"][1].no == "2"
+    for dev in calls["dev"]:
+        assert dev["bav"] == "5.83.0"
+        assert dev["dss"] == "1080,2400,3.0"

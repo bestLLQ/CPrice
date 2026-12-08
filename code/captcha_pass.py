@@ -44,7 +44,7 @@ DEVICE = {
 def device_from_profile(path):
     """Build captcha device parameters from the actual install profile."""
     prof = json.loads(Path(path).read_text(encoding="utf-8"))
-    from login572 import captcha_screen, hardware_hint
+    from login572 import captcha_dss, hardware_hint
 
     for key in ("device_trait", "device_brand", "soc", "uuid"):
         if not prof.get(key):
@@ -52,7 +52,7 @@ def device_from_profile(path):
     return {
         "dme": prof["device_trait"],
         "dbra": prof["device_brand"],
-        "dss": captcha_screen(prof),
+        "dss": captcha_dss(prof),
         "dhw": hardware_hint(prof["soc"]),
         "iaid": prof["uuid"],
     }

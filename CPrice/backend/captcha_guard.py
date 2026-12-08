@@ -102,6 +102,20 @@ def _identity() -> tuple[dict[str, Any], dict[str, Any]]:
     return st, prof
 
 
+def _dump_result(workdir: Path, result: Any) -> None:
+    """把每次作答的完整载荷（含 d 明文）落盘，失败也能复盘。"""
+    try:
+        public = getattr(result, "public", None)
+        if not callable(public):
+            return
+        workdir.mkdir(parents=True, exist_ok=True)
+        (workdir / "result.json").write_text(
+            json.dumps(public(full_d=True), ensure_ascii=False, indent=2),
+            encoding="utf-8")
+    except Exception as exc:  # 落盘失败不影响过码主流程
+        logger.warning("485 result.json 落盘失败: %s", exc)
+
+
 def solve_business_485(body: dict[str, Any], sk: str = "", ua: str = "") -> dict[str, Any]:
     """对业务 485 响应执行 app_call -> 识题 -> app_verify，返回 {ok,...}。"""
     import login572
@@ -117,8 +131,10 @@ def solve_business_485(body: dict[str, Any], sk: str = "", ua: str = "") -> dict
     if not sk:
         sk = str(st.get("sk") or prof.get("sk") or "")
     dev = {
-        "a": "1", "bcn": "dewu", "dss": login572.captcha_screen(prof),
-        "bav": login572.VERSION, "bcv": "1.3.1.250613", "webp": "1",
+        # bav/dss 必须与实弹成功样本一致（5.83.0 + KB2000 dss 3.0），
+        # 不能用业务 5.72.0 / 画像 dpi 密度，否则答案被风控判「校验失败」。
+        "a": "1", "bcn": "dewu", "dss": login572.captcha_dss(prof),
+        "bav": login572.CAPTCHA_BAV, "bcv": "1.3.1.250613", "webp": "1",
         "dme": prof["device_trait"], "dbra": prof["device_brand"],
         "nabi": "arm64-v8a", "dhw": login572.hardware_hint(prof.get("soc")),
         "dsb": "4296", "iaid": st["uuid"], "mf": "3,1,0,0",
@@ -132,8 +148,9 @@ def solve_business_485(body: dict[str, Any], sk: str = "", ua: str = "") -> dict
     cfg = effective_vlm_config()
     base_no = str(data.get("no") or "1")
     type_value = str(data.get("type") or "0")
-    logger.info("485 过码开始 sid=%s… deepseek=%s", str(sid)[:12],
-                (cfg.model if cfg else "未配置"))
+    logger.info("485 过码开始 sid=%s… deepseek=%s bav=%s dss=%s",
+                str(sid)[:12], (cfg.model if cfg else "未配置"),
+                dev["bav"], dev["dss"])
 
     def _fetch() -> dict:
         resp, _info = app_call(sid, sk, dev, no=base_no,
@@ -171,6 +188,11 @@ def solve_business_485(body: dict[str, Any], sk: str = "", ua: str = "") -> dict
             user_id=str(st.get("user_id") or ""),
             workdir=workdir, vlm_mode="auto", vlm_config=cfg,
         )
+        _dump_result(workdir, result)
+        page = getattr(result, "page", None) or {}
+        logger.info("485 解答 type=%s solution=%s d_source=%s d_len=%s",
+                    ch.type, json.dumps(result.solution, ensure_ascii=False),
+                    page.get("d_source"), getattr(result, "d_len", None))
         vr = result.response or {}
         ok = verify_succeeded(vr)
         logger.info("485 verify %s 第%d/%d次 code=%s msg=%s",
