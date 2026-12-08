@@ -14,7 +14,8 @@ from .constants import (CAPTCHA_SDK_VERSION, DEFAULT_PHONE, SUPPORTED_TYPES,
 from .errors import CaptchaError, ImageRecognitionError, UnsupportedCaptchaType
 from .images import choose_candidate, decode_data_url, rank_candidates, save_image
 from .models import Challenge, as_type, parse_challenge
-from .offline_d import build_from_page as build_offline_d, trace_from_xys
+from .offline_d import (build_env_data, build_from_page as build_offline_d,
+                        trace_from_xys)
 from .page import CaptchaPage, PageClickResult, PageDragResult
 from .rotate import distance_for_angle, estimate_angle
 from .slide import find_gap, piece_alpha_offset
@@ -241,7 +242,8 @@ def solve_challenge(challenge: Challenge | dict | str, *, sk: str,
                     one_stage: bool = False,
                     d_source: str = "auto",
                     vlm_mode: str = "auto",
-                    vlm_config: VlmConfig | None = None) -> SolveResult:
+                    vlm_config: VlmConfig | None = None,
+                    ua: str = "") -> SolveResult:
     if not isinstance(challenge, Challenge):
         challenge = parse_challenge(challenge)
     if challenge.type not in SUPPORTED_TYPES:
@@ -263,7 +265,10 @@ def solve_challenge(challenge: Challenge | dict | str, *, sk: str,
         device_info=dev,
     )
 
-    ua = os.environ.get("DEWU_APP_UA") or app_ua_for_device(dev)
+    # app_verify 必须与 app_call 用同一个 UA（同会话同一台设备），
+    # 调用方传入的 ua 优先；不能回退成写死 KB2000 的默认 Dalvik UA。
+    ua = (str(ua or "").strip() or os.environ.get("DEWU_APP_UA")
+          or app_ua_for_device(dev))
     if isinstance(action, PageClickResult):
         pt = build_click_verify_plaintext(
             challenge.session_id, sk, action.d, action.payload or {},
@@ -365,9 +370,16 @@ def solve_challenge(challenge: Challenge | dict | str, *, sk: str,
         d_source == "auto" and challenge.type in (0, 1, 2))
     if use_offline:
         try:
+            offline_env = offline_payload.get("data")
+            if not offline_env:
+                # 页面没吐 env 时按当前设备生成，而不是回退写死的
+                # KB2000 360x800/dpr3（会与 dss/viewport 自相矛盾）。
+                offline_env = build_env_data(
+                    ua=webview_ua_for_device(dev),
+                    width=viewport[0], height=viewport[1], dpr=dsf)
             d = build_offline_d(
                 offline_payload, session_id=challenge.session_id,
-                type_=challenge.type,
+                type_=challenge.type, data=offline_env,
             )
             used_d_source = "offline"
         except Exception as exc:

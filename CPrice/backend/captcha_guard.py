@@ -99,6 +99,11 @@ def _identity() -> tuple[dict[str, Any], dict[str, Any]]:
     st = login572.load_state(str(session_file()))
     if not st.get("uuid"):
         raise RuntimeError("缺少设备身份，请先登录")
+    # session.json 顶层不一定带机型字段；用画像补齐，避免 android_ua(st)
+    # 取不到 device_trait/android_version/build_id 直接 KeyError。
+    for key in ("device_trait", "device_brand", "android_version", "build_id"):
+        if not st.get(key) and prof.get(key):
+            st[key] = prof[key]
     return st, prof
 
 
@@ -143,10 +148,13 @@ def solve_business_485(body: dict[str, Any], sk: str = "", ua: str = "") -> dict
         "dtu": "myapp", "lang": "zh", "platform": "android",
         "userid": str(st.get("user_id") or ""),
     }
-    # 按当前画像机型独立计算浏览器指纹（GPU/内存/屏幕/UA），不再写死 KB2000。
+    # 按当前画像机型独立计算浏览器指纹（GPU/内存/UA），不再写死 KB2000。
     dev.update(login572.profile_device_hints(prof))
     if not ua:
         ua = login572.android_ua(st)
+    # app_call 与 app_verify 必须同 UA（同一会话同一台设备）；
+    # 不设置时 flow 会回退成写死 KB2000 的默认 Dalvik UA。
+    dev["app_ua"] = ua
     data = body.get("data") or {}
     cfg = effective_vlm_config()
     base_no = str(data.get("no") or "1")
@@ -195,6 +203,7 @@ def solve_business_485(body: dict[str, Any], sk: str = "", ua: str = "") -> dict
             ch, sk=sk, device=dev, submit=True,
             user_id=str(st.get("user_id") or ""),
             workdir=workdir, vlm_mode="auto", vlm_config=cfg,
+            ua=ua,
         )
         _dump_result(workdir, result)
         page = getattr(result, "page", None) or {}

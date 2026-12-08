@@ -432,12 +432,14 @@ def solve_485(sid, ident, ident_profile, vlm_config=None, vlm_mode="auto"):
         "lism": "0", "lisr": "0", "lish": "0", "bssm": "",
         "dtu": "myapp", "lang": "zh", "platform": "android",
     }
-    # 按当前画像机型独立计算浏览器指纹（GPU/内存/屏幕/UA），不再写死 KB2000。
+    # 按当前画像机型独立计算浏览器指纹（GPU/内存/UA），不再写死 KB2000。
     dev.update(profile_device_hints(ident_profile))
     from captcha.errors import CaptchaError, ChallengeExpired
     from captcha.models import unwrap_response
 
     ua = headers_for(ident, "", "1,adwx")["User-Agent"]
+    # app_call 与 app_verify 同 UA，避免会话内 UA 漂移被风控识别。
+    dev["app_ua"] = ua
 
     def _fetch():
         resp, _info = app_call(sid, ident["sk"], dev, type_value="0", ua=ua)
@@ -474,6 +476,7 @@ def solve_485(sid, ident, ident_profile, vlm_config=None, vlm_mode="auto"):
             workdir=workdir,
             vlm_mode=vlm_mode,
             vlm_config=vlm_config,
+            ua=ua,
         )
         try:
             workdir.mkdir(parents=True, exist_ok=True)

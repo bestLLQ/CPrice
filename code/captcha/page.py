@@ -268,17 +268,18 @@ def _device_memory_gb(info: dict) -> int:
 
 def _env_shim(device_info: dict | None = None, *,
               viewport: tuple[int, int] = (360, 800), dsf: float = 3.0) -> str:
-    """按当前设备画像生成 navigator/WebGL/屏幕指纹的 init script。
+    """按当前设备画像生成 navigator/WebGL 指纹的 init script。
 
-    设备身份从 25 台真机 catalog 随机生成，每台的内存/GPU/物理分辨率
-    各不相同，验证码页面的 JS 环境必须与画像同源，不能全用 KB2000。
+    设备身份从 25 台真机 catalog 随机生成，每台的内存/GPU 各不相同，
+    验证码页面的 JS 环境必须与画像同源，不能全用 KB2000。
+    注意：screen.width/height 不做覆写——Android WebView 里它们本来就是
+    CSS 像素（Playwright 的 viewport 已经给出正确值），覆写成物理像素
+    反而与真机行为不符；实弹成功样本也没有这层覆写。
     """
     info = dict(device_info or {})
     vendor, renderer = _gpu_for_device(info)
     memory = _device_memory_gb(info)
     cores = 8  # catalog 全部机型均为 8 核 SoC
-    phys_w = int(round(viewport[0] * float(dsf)))
-    phys_h = int(round(viewport[1] * float(dsf)))
     return """
 (function(){
   try { Object.defineProperty(navigator, 'webdriver',
@@ -291,16 +292,6 @@ def _env_shim(device_info: dict | None = None, *,
         {get: function(){return %(memory)s;}, configurable: true}); } catch(e) {}
   try { Object.defineProperty(navigator, 'hardwareConcurrency',
         {get: function(){return %(cores)d;}, configurable: true}); } catch(e) {}
-  try {
-    Object.defineProperty(screen, 'width',
-      {get: function(){return %(phys_w)d;}, configurable: true});
-    Object.defineProperty(screen, 'height',
-      {get: function(){return %(phys_h)d;}, configurable: true});
-    Object.defineProperty(screen, 'colorDepth',
-      {get: function(){return 24;}, configurable: true});
-    Object.defineProperty(screen, 'pixelDepth',
-      {get: function(){return 24;}, configurable: true});
-  } catch(e) {}
   try {
     var conn = {type:'cellular', effectiveType:'4g', downlink:9.2, rtt:0,
       saveData:false, onchange:null, addEventListener:function(){},
@@ -323,7 +314,7 @@ def _env_shim(device_info: dict | None = None, *,
     };
   } catch(e) {}
 })()
-""" % {"memory": memory, "cores": cores, "phys_w": phys_w, "phys_h": phys_h,
+""" % {"memory": memory, "cores": cores,
        "vendor": json.dumps(vendor), "renderer": json.dumps(renderer)}
 
 

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -21,33 +22,33 @@ def test_env_shim_kb2000_keeps_proven_baseline():
     assert '"Adreno (TM) 640"' in js  # 实弹成功样本 renderer
     assert '"Qualcomm"' in js
     assert "return 8;" in js  # 12GB -> Chrome deviceMemory 上限桶 8
-    assert "return 1080;" in js and "return 2400;" in js  # 360x800 * 3.0
+    # screen 不覆写：WebView 的 screen.width 本来就是 CSS 像素，
+    # Playwright viewport 已给出正确值，物理像素覆写反而穿帮。
+    assert "defineProperty(screen" not in js
     assert js == _ENV_SHIM  # 兼容旧引用
 
 
-def test_env_shim_per_device_gpu_and_screen():
+def test_env_shim_per_device_gpu():
     from captcha.page import _env_shim
 
     cases = [
         ({"dme": "PJD110", "soc": "SM8650", "ram_gb": 16},
-         (411, 905), 3.5, '"Qualcomm"', '"Adreno (TM) 750"'),
+         '"Qualcomm"', '"Adreno (TM) 750"'),
         ({"dme": "SM-S9210", "soc": "SM8650", "ram_gb": 8},
-         (384, 832), 2.8125, '"Qualcomm"', '"Adreno (TM) 750"'),
+         '"Qualcomm"', '"Adreno (TM) 750"'),
         ({"dme": "PHZ110", "soc": "MT6989", "ram_gb": 12},
-         (395, 869), 3.2, '"ARM"', '"Immortalis-G720 MC12"'),
+         '"ARM"', '"Immortalis-G720 MC12"'),
         ({"dme": "ALN-AL00", "soc": "Kirin9000s", "ram_gb": 12},
-         (420, 907), 3.0, '"Huawei"', '"Maleoon 910"'),
+         '"Huawei"', '"Maleoon 910"'),
         ({"dme": "SM-A5560", "soc": "Exynos1480", "ram_gb": 8},
-         (384, 832), 2.8125, '"Samsung"', '"Xclipse 530"'),
+         '"Samsung"', '"Xclipse 530"'),
         ({"dme": "Pixel 8", "soc": "Tensor G3", "ram_gb": 8},
-         (411, 914), 2.625, '"ARM"', '"Mali-G715"'),
+         '"ARM"', '"Mali-G715"'),
     ]
-    for info, viewport, dsf, vendor, renderer in cases:
-        js = _env_shim(info, viewport=viewport, dsf=dsf)
+    for info, vendor, renderer in cases:
+        js = _env_shim(info)
         assert vendor in js and renderer in js, info
         assert '"Adreno (TM) 640"' not in js, info  # 不能再用 KB2000 的 GPU
-        assert f"return {round(viewport[0] * dsf)};" in js, info
-        assert f"return {round(viewport[1] * dsf)};" in js, info
 
 
 def test_device_memory_buckets():
@@ -145,3 +146,104 @@ def test_run_page_passes_device_info(monkeypatch):
     flow.solve_challenge(ch, sk="sk", device=dev, submit=False)
     assert seen["device_info"]["soc"] == "SM8650"
     assert seen["viewport"] == (384, 832)
+
+
+def test_verify_uses_same_ua_as_call(monkeypatch):
+    """app_verify 必须与 app_call 同 UA，不能回退写死 KB2000 的 Dalvik UA。"""
+    import captcha.flow as flow
+    from captcha.models import parse_challenge
+
+    seen = {}
+
+    class FakePage:
+        def __init__(self, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def open_challenge(self, *a):
+            pass
+
+        def drag_slide(self, gap, **kw):
+            from captcha.page import PageDragResult
+            track = [{"t": 0, "x": 0.0, "y": 0.0},
+                     {"t": 60, "x": 50.0, "y": 0.0},
+                     {"t": 120, "x": 100.0, "y": 0.0}]
+            return PageDragResult(d="d", track=track, start_x=0.0, start_y=0.0,
+                                  end_x=1.0, end_y=0.0, dist=1.0,
+                                  dsf=3.0, xys=None, payload=None)
+
+    def fake_verify(pt, sk, *, ua, transport):
+        seen["ua"] = ua
+        return {"code": 1, "msg": "验证成功"}, {}
+
+    monkeypatch.setattr(flow, "CaptchaPage", FakePage)
+    monkeypatch.setattr(flow, "find_gap", lambda *a: (100.0, 0.9, None))
+    monkeypatch.setattr(flow, "piece_alpha_offset", lambda *a: 0.0)
+    monkeypatch.setattr(flow, "app_verify", fake_verify)
+    tiny = "data:image/webp;base64,aGk="
+    ch = parse_challenge({"sessionId": "s", "no": "1", "type": "0",
+                          "bgImage": tiny, "image": tiny})
+    dev = {"dme": "Pixel 8", "dss": "1080,2400,2.625",
+           "android_version": "14", "build_id": "AP2A.240905.003"}
+    call_ua = "duapp/5.72.0(android;14)"
+    flow.solve_challenge(ch, sk="sk", device=dev, submit=True, ua=call_ua)
+    assert seen["ua"] == call_ua
+    # 不传 ua 时也应跟随画像机型，而不是 KB2000。
+    flow.solve_challenge(ch, sk="sk", device=dev, submit=True)
+    assert "Pixel 8 Build/AP2A.240905.003" in seen["ua"]
+    assert "KB2000" not in seen["ua"]
+
+
+def test_offline_env_follows_device_when_page_data_missing(monkeypatch):
+    """页面没吐 env 时，离线 d 的环境数据按当前设备生成，不回退 KB2000。"""
+    import captcha.flow as flow
+    from captcha.models import parse_challenge
+
+    seen = {}
+
+    class FakePage:
+        def __init__(self, **kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def open_challenge(self, *a):
+            pass
+
+        def drag_slide(self, gap, **kw):
+            from captcha.page import PageDragResult
+            track = [{"t": 0, "x": 0.0, "y": 0.0},
+                     {"t": 120, "x": 100.0, "y": 0.0}]
+            return PageDragResult(
+                d="d", track=track, start_x=0.0, start_y=0.0,
+                end_x=1.0, end_y=0.0, dist=1.0, dsf=2.812,
+                xys=None,
+                payload={"x": 100, "xys": "t=0,e=s,x=0,y=0,s=0,p=1"})
+
+    def fake_offline(payload, **kw):
+        seen["env"] = json.loads(kw["data"])
+        return "offline-d"
+
+    monkeypatch.setattr(flow, "CaptchaPage", FakePage)
+    monkeypatch.setattr(flow, "find_gap", lambda *a: (100.0, 0.9, None))
+    monkeypatch.setattr(flow, "piece_alpha_offset", lambda *a: 0.0)
+    monkeypatch.setattr(flow, "build_offline_d", fake_offline)
+    tiny = "data:image/webp;base64,aGk="
+    ch = parse_challenge({"sessionId": "s", "no": "1", "type": "0",
+                          "bgImage": tiny, "image": tiny})
+    dev = {"dme": "SM-S9210", "dss": "1080,2340,2.812",
+           "android_version": "14", "build_id": "UP1A.231005.007"}
+    flow.solve_challenge(ch, sk="sk", device=dev, submit=False)
+    env = seen["env"]
+    assert env["dbw"] == 384 and env["dbh"] == 832  # SM-S9210 viewport
+    assert env["dpr"] == 2.812
+    assert "SM-S9210" in env["dua"] and "KB2000" not in env["dua"]

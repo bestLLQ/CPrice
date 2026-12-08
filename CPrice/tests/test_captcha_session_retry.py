@@ -50,6 +50,7 @@ def _setup(monkeypatch, tmp_path, verify_responses):
     def fake_solve(ch, **kw):
         calls["solve"].append(ch)
         calls["dev"].append(dict(kw.get("device") or {}))
+        calls.setdefault("solve_kw", []).append(kw)
         return SimpleNamespace(response=verify_responses.pop(0), type=ch.type,
                                solution={}, d_len=0, page={})
 
@@ -204,3 +205,35 @@ def test_login_first_reject_then_new_challenge_passes(monkeypatch, tmp_path):
     for dev in calls["dev"]:
         assert dev["bav"] == "5.72.0"
         assert dev["dss"] == "1080,2400,3.0"
+
+
+def test_business_verify_ua_matches_call(monkeypatch, tmp_path):
+    """app_verify 与 app_call 必须同 UA（同会话同设备），不能回退 KB2000。"""
+    guard, calls = _setup(monkeypatch, tmp_path, [
+        {"code": 1, "msg": "验证成功"},
+    ])
+    out = guard.solve_business_485(dict(_BODY), sk="sk-x", ua="ua-test")
+    assert out["ok"] is True
+    kw = calls["solve_kw"][0]
+    assert kw["ua"] == "ua-test"
+    assert kw["device"]["app_ua"] == "ua-test"
+
+
+def test_identity_fills_device_fields_from_profile(monkeypatch, tmp_path):
+    """session.json 缺机型字段时用画像补齐，android_ua(st) 不能 KeyError。"""
+    import login572
+    from backend import captcha_guard
+
+    prof = {"device_trait": "Pixel 8", "device_brand": "Google",
+            "android_version": "14", "build_id": "AP2A.240905.003",
+            "soc": "Tensor G3", "ram_gb": 8}
+    pf = tmp_path / "device_profile.json"
+    pf.write_text(json.dumps(prof), encoding="utf-8")
+    sf = tmp_path / "session.json"
+    sf.write_text(json.dumps({"uuid": "u" * 32}), encoding="utf-8")
+    monkeypatch.setattr(captcha_guard, "profile_file", lambda: str(pf))
+    monkeypatch.setattr(captcha_guard, "session_file", lambda: str(sf))
+    st, p2 = captcha_guard._identity()
+    assert st["device_trait"] == "Pixel 8"
+    ua = login572.android_ua(st)
+    assert "Pixel 8 Build/AP2A.240905.003" in ua

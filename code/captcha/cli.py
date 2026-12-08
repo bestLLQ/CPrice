@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .api import app_call
 from .business import BusinessIdentity, extract_sid_485, extract_type_485, send_captcha
-from .constants import DEFAULT_PHONE
+from .constants import DEFAULT_PHONE, app_ua_for_device
 from .errors import CaptchaError, RiskControlError
 from .flow import solve_challenge
 from .models import parse_challenge, verify_succeeded
@@ -102,6 +102,12 @@ def main(argv: list[str] | None = None) -> int:
         print("[!] --session 不能为空；不会回退到发送短信", file=sys.stderr)
         return 2
     dev = _device(args.device)
+    # CPrice 业务链路是 5.72.0：sendCaptcha/app_call/app_verify 的 bav 与
+    # app_version 必须一致，不能一个 5.83 一个 5.72（设备 JSON 可显式覆盖）。
+    dev.setdefault("app_version", "5.72.0")
+    dev.setdefault("bav", dev["app_version"])
+    # app_call 与 app_verify 同 UA（跟随设备画像，不写死 KB2000）。
+    cli_ua = str(dev.get("app_ua") or "").strip() or app_ua_for_device(dev)
     sk = args.sk or str(dev.get("sk") or "")
     if not sk:
         raise SystemExit("缺少 --sk（或环境变量 DEWU_SK）")
@@ -157,7 +163,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[{min(attempt + 1, 3)}/3] app_call attempt={attempt}", file=sys.stderr, flush=True)
             response, info = app_call(session_id, sk, dev, no=round_no,
                                       type_value=type_value,
-                                      user_id=str(dev.get("userid", "")), transport=args.transport)
+                                      user_id=str(dev.get("userid", "")),
+                                      ua=cli_ua, transport=args.transport)
             if response.get("code") != 1:
                 print(json.dumps(response, ensure_ascii=False)[:1000], file=sys.stderr)
                 return 3
@@ -181,6 +188,7 @@ def main(argv: list[str] | None = None) -> int:
                 d_source=args.d_source,
                 vlm_mode=args.vlm,
                 vlm_config=vlm_config,
+                ua=cli_ua,
             )
         except (CaptchaError, RiskControlError) as exc:
             print(f"[!] {exc}", file=sys.stderr)
