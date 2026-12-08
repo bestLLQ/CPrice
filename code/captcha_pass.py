@@ -44,18 +44,21 @@ DEVICE = {
 def device_from_profile(path):
     """Build captcha device parameters from the actual install profile."""
     prof = json.loads(Path(path).read_text(encoding="utf-8"))
-    from login572 import captcha_dss, hardware_hint
+    from login572 import captcha_dss, hardware_hint, profile_device_hints
 
     for key in ("device_trait", "device_brand", "soc", "uuid"):
         if not prof.get(key):
             raise SystemExit(f"设备画像缺少 {key}：{path}")
-    return {
+    dev = {
         "dme": prof["device_trait"],
         "dbra": prof["device_brand"],
         "dss": captcha_dss(prof),
         "dhw": hardware_hint(prof["soc"]),
         "iaid": prof["uuid"],
     }
+    # 按当前画像机型独立计算浏览器指纹（GPU/内存/屏幕/UA）。
+    dev.update(profile_device_hints(prof))
+    return dev
 
 
 def business(session, spu, sku):

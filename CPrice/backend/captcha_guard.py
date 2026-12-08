@@ -143,15 +143,22 @@ def solve_business_485(body: dict[str, Any], sk: str = "", ua: str = "") -> dict
         "dtu": "myapp", "lang": "zh", "platform": "android",
         "userid": str(st.get("user_id") or ""),
     }
+    # 按当前画像机型独立计算浏览器指纹（GPU/内存/屏幕/UA），不再写死 KB2000。
+    dev.update(login572.profile_device_hints(prof))
     if not ua:
         ua = login572.android_ua(st)
     data = body.get("data") or {}
     cfg = effective_vlm_config()
     base_no = str(data.get("no") or "1")
     type_value = str(data.get("type") or "0")
+    from captcha.page import _gpu_for_device
+    _vendor, _renderer = _gpu_for_device(dev)
     logger.info("485 过码开始 sid=%s… deepseek=%s bav=%s dss=%s",
                 str(sid)[:12], (cfg.model if cfg else "未配置"),
                 dev["bav"], dev["dss"])
+    logger.info("485 设备指纹 dme=%s soc=%s ram=%sGB gpu=%s/%s",
+                dev.get("dme"), dev.get("soc"), dev.get("ram_gb"),
+                _vendor, _renderer)
 
     def _fetch() -> dict:
         resp, _info = app_call(sid, sk, dev, no=base_no,

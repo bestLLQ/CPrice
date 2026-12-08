@@ -73,10 +73,11 @@ APP_BUILD = "5.72.0.10"
 # captcha 过码 bav 必须与业务版本一致（5.72.0），不能走 5.83.0，
 # 否则与业务请求签名/设备指纹版本不一致会被风控拦截。
 CAPTCHA_BAV = VERSION
-# 已实弹验证的 captcha dss 基线（真机抓包值）。dss 决定验证码页面
-# viewport/dsf 与拖动距离映射，不能直接用画像的 dpi/160 密度：
-# KB2000 420dpi -> 2.625 会得到 411x914 viewport，旋转/滑块角度→CSS
-# 位移映射与已验证的 360x800(dss 3.0) 不同，导致答案系统性被判错。
+# 已实弹验证的 captcha dss 基线（真机抓包值），按机型逐台维护：
+# KB2000 是唯一有全链路成功样本的机型（dss=3.0 -> viewport 360x800）。
+# 其余机型没有实测样本，一律用各自画像的 screen_width/height/density
+# 独立计算 dss（见 captcha_screen），不套用 KB2000 的像素/密度。
+# 新机型实弹验证通过后再往这张表里加基线。
 CAPTCHA_DSS_BASELINE = {"KB2000": "1080,2400,3.0"}
 USERNAME_KEY = b"mobile0123456789"
 ALT = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -183,6 +184,21 @@ def captcha_dss(profile):
     if baseline:
         return baseline
     return captcha_screen(profile)
+
+
+def profile_device_hints(profile):
+    """从设备画像抽取按机型独立计算的硬件指纹字段。
+
+    只用于浏览器侧（webview UA / navigator / WebGL / screen）；
+    app_call / app_verify 的明文按白名单取字段，这些额外键不会外发。
+    """
+    hints = {}
+    for key in ("soc", "ram_gb", "screen_width", "screen_height",
+                "screen_dpi", "screen_density", "android_version", "build_id"):
+        value = profile.get(key)
+        if value not in (None, ""):
+            hints[key] = value
+    return hints
 
 
 def new_identity(profile):
@@ -416,6 +432,8 @@ def solve_485(sid, ident, ident_profile, vlm_config=None, vlm_mode="auto"):
         "lism": "0", "lisr": "0", "lish": "0", "bssm": "",
         "dtu": "myapp", "lang": "zh", "platform": "android",
     }
+    # 按当前画像机型独立计算浏览器指纹（GPU/内存/屏幕/UA），不再写死 KB2000。
+    dev.update(profile_device_hints(ident_profile))
     from captcha.errors import CaptchaError, ChallengeExpired
     from captcha.models import unwrap_response
 

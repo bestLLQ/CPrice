@@ -206,7 +206,80 @@ def _ensure_browser(prefer_chromium: bool = False) -> dict:
         return {}
 
 
-_ENV_SHIM = r"""
+# ---- 按设备独立生成浏览器指纹（不能全部写死 KB2000）----
+# SoC -> (WebGL UNMASKED_VENDOR, UNMASKED_RENDERER)。Android WebView 的
+# WebGL vendor：高通=Qualcomm，ARM Mali 系（联发科/麒麟旧款/Tensor）=ARM，
+# 麒麟 9000s 自研 GPU=Huawei，三星 Xclipse=Samsung。
+_GPU_BY_SOC = {
+    "sm8250": ("Qualcomm", "Adreno (TM) 650"),   # 骁龙865
+    "sm8475": ("Qualcomm", "Adreno (TM) 730"),   # 骁龙8+ Gen1
+    "sm8550": ("Qualcomm", "Adreno (TM) 740"),   # 骁龙8 Gen2
+    "sm8650": ("Qualcomm", "Adreno (TM) 750"),   # 骁龙8 Gen3
+    "sm8750": ("Qualcomm", "Adreno (TM) 830"),   # 骁龙8 Elite
+    "sm7450": ("Qualcomm", "Adreno (TM) 662"),   # 骁龙7 Gen1
+    "sm6450": ("Qualcomm", "Adreno (TM) 710"),   # 骁龙7 Gen3
+    "mt6897": ("ARM", "Mali-G615 MC6"),          # 天玑8300
+    "mt6896": ("ARM", "Mali-G610 MC6"),          # 天玑8200
+    "mt6989": ("ARM", "Immortalis-G720 MC12"),   # 天玑9300
+    "mt6833": ("ARM", "Mali-G57 MC2"),           # 天玑700
+    "kirin9000s": ("Huawei", "Maleoon 910"),
+    "exynos1480": ("Samsung", "Xclipse 530"),
+    "tensor g1": ("ARM", "Mali-G78"),
+    "tensor g2": ("ARM", "Mali-G710"),
+    "tensor g3": ("ARM", "Mali-G715"),
+}
+# KB2000 实弹成功样本的 WebGL renderer 是 Adreno 640（真机 865 应为 650），
+# 已验证机型保留成功样本值，其余机型按 SoC 真实 GPU 独立计算。
+_GPU_BY_TRAIT = {"KB2000": ("Qualcomm", "Adreno (TM) 640")}
+
+
+def _gpu_for_device(info: dict) -> tuple[str, str]:
+    trait = str(info.get("dme") or info.get("device_trait") or "")
+    if trait in _GPU_BY_TRAIT:
+        return _GPU_BY_TRAIT[trait]
+    soc = str(info.get("soc") or "").strip().lower()
+    if soc in _GPU_BY_SOC:
+        return _GPU_BY_SOC[soc]
+    hint = str(info.get("dhw") or "").strip().lower()
+    if hint == "mtk":
+        return ("ARM", "Mali-G610 MC6")
+    if hint == "exynos":
+        return ("Samsung", "Xclipse 530")
+    if hint in ("google", "kirin"):
+        return ("ARM", "Mali-G715")
+    return ("Qualcomm", "Adreno (TM) 640")
+
+
+def _device_memory_gb(info: dict) -> int:
+    """navigator.deviceMemory 按 Chrome 规范分桶（0.25…8，上限 8）。"""
+    try:
+        ram = float(info.get("ram_gb") or 8)
+    except (TypeError, ValueError):
+        ram = 8.0
+    if ram <= 0:
+        ram = 8.0
+    buckets = (0.25, 0.5, 1, 2, 4, 8)
+    picked = buckets[0]
+    for b in buckets:
+        if ram >= b:
+            picked = b
+    return int(picked) if picked >= 1 else picked
+
+
+def _env_shim(device_info: dict | None = None, *,
+              viewport: tuple[int, int] = (360, 800), dsf: float = 3.0) -> str:
+    """按当前设备画像生成 navigator/WebGL/屏幕指纹的 init script。
+
+    设备身份从 25 台真机 catalog 随机生成，每台的内存/GPU/物理分辨率
+    各不相同，验证码页面的 JS 环境必须与画像同源，不能全用 KB2000。
+    """
+    info = dict(device_info or {})
+    vendor, renderer = _gpu_for_device(info)
+    memory = _device_memory_gb(info)
+    cores = 8  # catalog 全部机型均为 8 核 SoC
+    phys_w = int(round(viewport[0] * float(dsf)))
+    phys_h = int(round(viewport[1] * float(dsf)))
+    return """
 (function(){
   try { Object.defineProperty(navigator, 'webdriver',
         {get: function(){return false;}, configurable: true}); } catch(e) {}
@@ -215,9 +288,19 @@ _ENV_SHIM = r"""
   try { Object.defineProperty(navigator, 'platform',
         {get: function(){return 'Linux armv8l';}, configurable: true}); } catch(e) {}
   try { Object.defineProperty(navigator, 'deviceMemory',
-        {get: function(){return 8;}, configurable: true}); } catch(e) {}
+        {get: function(){return %(memory)s;}, configurable: true}); } catch(e) {}
   try { Object.defineProperty(navigator, 'hardwareConcurrency',
-        {get: function(){return 8;}, configurable: true}); } catch(e) {}
+        {get: function(){return %(cores)d;}, configurable: true}); } catch(e) {}
+  try {
+    Object.defineProperty(screen, 'width',
+      {get: function(){return %(phys_w)d;}, configurable: true});
+    Object.defineProperty(screen, 'height',
+      {get: function(){return %(phys_h)d;}, configurable: true});
+    Object.defineProperty(screen, 'colorDepth',
+      {get: function(){return 24;}, configurable: true});
+    Object.defineProperty(screen, 'pixelDepth',
+      {get: function(){return 24;}, configurable: true});
+  } catch(e) {}
   try {
     var conn = {type:'cellular', effectiveType:'4g', downlink:9.2, rtt:0,
       saveData:false, onchange:null, addEventListener:function(){},
@@ -228,19 +311,24 @@ _ENV_SHIM = r"""
   try {
     var glGet = WebGLRenderingContext.prototype.getParameter;
     WebGLRenderingContext.prototype.getParameter = function(p) {
-      if (p === 37445) return 'Qualcomm';
-      if (p === 37446) return 'Adreno (TM) 640';
+      if (p === 37445) return %(vendor)s;
+      if (p === 37446) return %(renderer)s;
       return glGet.call(this, p);
     };
     var gl2Get = WebGL2RenderingContext.prototype.getParameter;
     WebGL2RenderingContext.prototype.getParameter = function(p) {
-      if (p === 37445) return 'Qualcomm';
-      if (p === 37446) return 'Adreno (TM) 640';
+      if (p === 37445) return %(vendor)s;
+      if (p === 37446) return %(renderer)s;
       return gl2Get.call(this, p);
     };
   } catch(e) {}
 })()
-"""
+""" % {"memory": memory, "cores": cores, "phys_w": phys_w, "phys_h": phys_h,
+       "vendor": json.dumps(vendor), "renderer": json.dumps(renderer)}
+
+
+# 兼容旧引用：无设备信息时即 KB2000 成功样本（8GB 桶 / Adreno 640 / 1080x2400）。
+_ENV_SHIM = _env_shim({"dme": "KB2000", "ram_gb": 12})
 
 _HOOK = r"""
 (function(){
@@ -446,8 +534,10 @@ class CaptchaPage:
 
     def __init__(self, *, headless: bool = True, viewport: tuple[int, int] = (360, 800),
                  dsf: float = 3.0, ua: str = WEBVIEW_UA, timeout_ms: int = 45000,
-                 settle_ms: int = 3200, proxy: str | None = None):
+                 settle_ms: int = 3200, proxy: str | None = None,
+                 device_info: dict | None = None):
         self.headless = headless
+        self.device_info = dict(device_info or {})
         self.viewport = viewport
         self.dsf = float(dsf)
         self.ua = ua
@@ -502,7 +592,8 @@ class CaptchaPage:
                 locale="zh-CN",
                 timezone_id="Asia/Shanghai",
             )
-            self._ctx.add_init_script(_ENV_SHIM)
+            self._ctx.add_init_script(_env_shim(
+                self.device_info, viewport=self.viewport, dsf=self.dsf))
             self.page = self._ctx.new_page()
             self.page.add_init_script(_HOOK)
             self._install_local_assets()

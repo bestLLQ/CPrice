@@ -112,9 +112,12 @@ def _run_page(challenge: Challenge, *, manual_rel: float | None,
               one_stage: bool = False,
               vlm_mode: str = "auto",
               vlm_config: VlmConfig | None = None,
+              device_info: dict | None = None,
               ) -> tuple[PageDragResult | PageClickResult, dict]:
     page_kwargs = {}
     browser_kwargs = {"ua": webview_ua} if webview_ua else {}
+    # 浏览器内 navigator/WebGL/屏幕指纹按当前设备画像独立生成。
+    browser_kwargs["device_info"] = dict(device_info or {})
     if drag_steps is not None:
         page_kwargs["steps"] = max(3, int(drag_steps))
     if synth_interval_ms is not None:
@@ -257,6 +260,7 @@ def solve_challenge(challenge: Challenge | dict | str, *, sk: str,
         one_stage=one_stage,
         vlm_mode=vlm_mode,
         vlm_config=vlm_config,
+        device_info=dev,
     )
 
     ua = os.environ.get("DEWU_APP_UA") or app_ua_for_device(dev)
