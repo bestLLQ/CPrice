@@ -133,6 +133,11 @@ def solve_business_485(body: dict[str, Any], sk: str = "", ua: str = "") -> dict
     if not sid:
         return {"ok": False, "error": "485 响应缺少 sessionId"}
     st, prof = _identity()
+    # 机型字段必须齐全：缺失直接报错让用户重建设备身份，
+    # 绝不静默回退 KB2000（回退设备与业务请求矛盾必被判失败）。
+    for key in ("device_trait", "device_brand"):
+        if not str(prof.get(key) or "").strip():
+            raise RuntimeError(f"设备画像缺少 {key}，请点击「重建设备身份」")
     if not sk:
         sk = str(st.get("sk") or prof.get("sk") or "")
     dev = {

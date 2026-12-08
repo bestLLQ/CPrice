@@ -12,8 +12,8 @@ from typing import Any
 from ._vendor.envelope import build_captcha_data
 from ._vendor.x32 import make_uuid
 from .constants import (
-    APP_CALL_PATH, APP_UA, APP_VERIFY_PATH, BASE_URL, CAPTCHA_SDK_VERSION,
-    DEFAULT_UUID,
+    APP_CALL_PATH, APP_VERIFY_PATH, BASE_URL, CAPTCHA_SDK_VERSION,
+    app_ua_for_device,
 )
 from .errors import CaptchaError, RiskControlError
 from .track import serialize_plaintext
@@ -35,8 +35,12 @@ def curl_header_args(headers: dict) -> list[str]:
     return args
 
 
-def _post(path: str, data: str, sk: str, *, ua: str = APP_UA,
+def _post(path: str, data: str, sk: str, *, ua: str = "",
           transport: str = "curl", timeout: int = 30) -> dict:
+    # UA 必须由调用方显式传入（与业务请求同 UA），没有写死 KB2000 的默认值。
+    ua = str(ua or "").strip()
+    if not ua:
+        raise CaptchaError("缺少 User-Agent：必须与业务请求同 UA，不允许默认 KB2000")
     body = json.dumps({"data": data}, separators=(",", ":")).encode()
     headers = {
         "sk": sk,
@@ -88,8 +92,13 @@ def _post(path: str, data: str, sk: str, *, ua: str = APP_UA,
 
 def app_call(session_id: str, sk: str, device: dict | None = None, *,
              no: str = "1", type_value: str | int = "0", user_id: str = "",
-             ua: str = APP_UA, transport: str = "curl") -> tuple[dict, dict]:
+             ua: str = "", transport: str = "curl") -> tuple[dict, dict]:
     dev = dict(device or {})
+    # UA 未显式传入时按当前设备画像生成；缺机型字段直接报错，不回退 KB2000。
+    ua = str(ua or "").strip() or app_ua_for_device(dev)
+    iaid = str(dev.get("iaid") or "").strip()
+    if not iaid:
+        raise CaptchaError("app_call 缺少 iaid（设备 uuid）：不允许回退默认设备")
     pt = {
         "a": "1",
         "bcn": "dewu",
@@ -101,7 +110,7 @@ def app_call(session_id: str, sk: str, device: dict | None = None, *,
         "type": str(type_value),
         "userid": str(user_id or dev.get("userid", "")),
         "dtu": dev.get("dtu", "myapp"),
-        "iaid": dev.get("iaid", DEFAULT_UUID),
+        "iaid": iaid,
         "bcv": dev.get("bcv", CAPTCHA_SDK_VERSION),
         "webp": "1",
     }
@@ -110,14 +119,14 @@ def app_call(session_id: str, sk: str, device: dict | None = None, *,
     return _post(APP_CALL_PATH, data, sk, ua=ua, transport=transport), info
 
 
-def app_verify(pt: dict, sk: str, *, ua: str = APP_UA,
+def app_verify(pt: dict, sk: str, *, ua: str = "",
                transport: str = "curl") -> tuple[dict, dict]:
     uuid = make_uuid(1)[0]
     data, info = build_captcha_data(serialize_plaintext(pt), uuid_str=uuid)
     return _post(APP_VERIFY_PATH, data, sk, ua=ua, transport=transport), info
 
 
-def post_json(path: str, payload: dict, sk: str, *, ua: str = APP_UA,
+def post_json(path: str, payload: dict, sk: str, *, ua: str = "",
               transport: str = "curl") -> dict:
     return _post(path, payload["data"], sk, ua=ua, transport=transport)
 

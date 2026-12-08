@@ -16,7 +16,7 @@ for p in (str(ROOT), str(ROOT.parent / "code")):
 
 
 def test_env_shim_kb2000_keeps_proven_baseline():
-    from captcha.page import _env_shim, _ENV_SHIM
+    from captcha.page import _env_shim
 
     js = _env_shim({"dme": "KB2000", "soc": "SM8250", "ram_gb": 12})
     assert '"Adreno (TM) 640"' in js  # 实弹成功样本 renderer
@@ -25,7 +25,6 @@ def test_env_shim_kb2000_keeps_proven_baseline():
     # screen 不覆写：WebView 的 screen.width 本来就是 CSS 像素，
     # Playwright viewport 已给出正确值，物理像素覆写反而穿帮。
     assert "defineProperty(screen" not in js
-    assert js == _ENV_SHIM  # 兼容旧引用
 
 
 def test_env_shim_per_device_gpu():
@@ -85,16 +84,65 @@ def test_profile_device_hints_only_profile_fields():
     assert "uuid" not in hints and "sk" not in hints
 
 
+def test_profile_device_hints_missing_fields_raise():
+    """soc/ram/系统版本/build_id 缺失必须报错，不允许浏览器侧回退默认。"""
+    import pytest
+    import login572
+
+    with pytest.raises(ValueError):
+        login572.profile_device_hints({"device_trait": "Pixel 8"})
+
+
 def test_hints_not_leaked_to_verify_plaintext():
     """画像透传字段只用于浏览器侧，app_verify 明文按白名单取字段。"""
     from captcha.track import build_click_verify_plaintext
     import login572
 
-    dev = {"dme": "Pixel 8", "dbra": "Google", "dss": "1080,2400,2.625"}
+    dev = {"dme": "Pixel 8", "dbra": "Google", "dss": "1080,2400,2.625",
+           "bav": "5.72.0", "dhw": "google", "iaid": "u" * 32}
     dev.update(login572.profile_device_hints(
-        {"soc": "Tensor G3", "ram_gb": 8, "build_id": "AP1A.240405.002"}))
+        {"soc": "Tensor G3", "ram_gb": 8, "android_version": "14",
+         "build_id": "AP1A.240405.002"}))
     pt = build_click_verify_plaintext("sid", "sk", "d", {}, device=dev)
     assert "soc" not in pt and "ram_gb" not in pt and "build_id" not in pt
+
+
+def test_no_kb2000_fallback_anywhere():
+    """设备字段缺失必须报错，严禁静默回退写死的 KB2000。"""
+    import pytest
+    from captcha.constants import app_ua_for_device, webview_ua_for_device
+    from captcha.track import _app_verify_device
+    from captcha.offline_d import build_env_data
+    from captcha.flow import _viewport_for_device
+
+    with pytest.raises(ValueError):
+        app_ua_for_device({})
+    with pytest.raises(ValueError):
+        webview_ua_for_device({"dme": "Pixel 8"})  # 缺 android/build
+    with pytest.raises(ValueError):
+        _app_verify_device({"dme": "Pixel 8", "dbra": "Google"})
+    with pytest.raises(ValueError):
+        _app_verify_device(None)
+    with pytest.raises(ValueError):
+        build_env_data(ua="", width=384, height=832, dpr=2.812)
+    with pytest.raises(ValueError):
+        _viewport_for_device({})
+    # 显式给了画像就正常生成，且不含 KB2000
+    ua = app_ua_for_device({"dme": "Pixel 8", "android_version": "14",
+                            "build_id": "AP2A.240905.003"})
+    assert "Pixel 8" in ua and "KB2000" not in ua
+
+
+def test_verify_device_uses_given_profile_not_placeholder():
+    """app_verify 明文的设备字段全部来自传入画像，无 KB2000 占位值。"""
+    from captcha.track import _app_verify_device
+
+    dev = {"dme": "SM-S9210", "dbra": "samsung", "dss": "1080,2340,2.812",
+           "bav": "5.72.0", "dhw": "qcom", "iaid": "f" * 32}
+    out = _app_verify_device(dev)
+    assert out["dme"] == "SM-S9210" and out["dbra"] == "samsung"
+    assert out["dss"] == "1080,2340,2.812" and out["iaid"] == "f" * 32
+    assert "KB2000" not in json.dumps(out)
 
 
 def test_webview_ua_follows_profile():
@@ -141,8 +189,10 @@ def test_run_page_passes_device_info(monkeypatch):
     tiny = ("data:image/webp;base64,aGk=")
     ch = parse_challenge({"sessionId": "s", "no": "1", "type": "0",
                           "bgImage": tiny, "image": tiny})
-    dev = {"dme": "SM-S9210", "dss": "1080,2340,2.812",
-           "soc": "SM8650", "ram_gb": 8}
+    dev = {"dme": "SM-S9210", "dbra": "samsung", "dss": "1080,2340,2.812",
+           "bav": "5.72.0", "dhw": "qcom", "iaid": "u" * 32,
+           "soc": "SM8650", "ram_gb": 8,
+           "android_version": "14", "build_id": "UP1A.231005.007"}
     flow.solve_challenge(ch, sk="sk", device=dev, submit=False)
     assert seen["device_info"]["soc"] == "SM8650"
     assert seen["viewport"] == (384, 832)
@@ -188,7 +238,8 @@ def test_verify_uses_same_ua_as_call(monkeypatch):
     tiny = "data:image/webp;base64,aGk="
     ch = parse_challenge({"sessionId": "s", "no": "1", "type": "0",
                           "bgImage": tiny, "image": tiny})
-    dev = {"dme": "Pixel 8", "dss": "1080,2400,2.625",
+    dev = {"dme": "Pixel 8", "dbra": "Google", "dss": "1080,2400,2.625",
+           "bav": "5.72.0", "dhw": "google", "iaid": "u" * 32,
            "android_version": "14", "build_id": "AP2A.240905.003"}
     call_ua = "duapp/5.72.0(android;14)"
     flow.solve_challenge(ch, sk="sk", device=dev, submit=True, ua=call_ua)
@@ -240,7 +291,8 @@ def test_offline_env_follows_device_when_page_data_missing(monkeypatch):
     tiny = "data:image/webp;base64,aGk="
     ch = parse_challenge({"sessionId": "s", "no": "1", "type": "0",
                           "bgImage": tiny, "image": tiny})
-    dev = {"dme": "SM-S9210", "dss": "1080,2340,2.812",
+    dev = {"dme": "SM-S9210", "dbra": "samsung", "dss": "1080,2340,2.812",
+           "bav": "5.72.0", "dhw": "qcom", "iaid": "u" * 32,
            "android_version": "14", "build_id": "UP1A.231005.007"}
     flow.solve_challenge(ch, sk="sk", device=dev, submit=False)
     env = seen["env"]

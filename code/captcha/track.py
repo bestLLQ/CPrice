@@ -24,11 +24,22 @@ DEFAULT_SQT_MS = 1_723
 DEFAULT_DGYRO_OFFSET_MS = 90
 
 
+# 设备身份字段必须由当前画像提供；缺失即报错，
+# 严禁静默回退 KB2000（与 app_call/业务请求的设备自相矛盾必被判失败）。
+_REQUIRED_DEVICE_KEYS = ("dss", "bav", "dme", "dbra", "dhw", "iaid")
+
+
 def _app_verify_device(device: dict | None) -> dict:
     dev = {k: v for k, v in DEVICE_PLACEHOLDER.items() if k != "dbs_prefix"}
     for key, value in (device or {}).items():
         if key in _APP_VERIFY_DEVICE_KEYS and value is not None:
             dev[key] = value
+    missing = [k for k in _REQUIRED_DEVICE_KEYS
+               if not str(dev.get(k) or "").strip()]
+    if missing:
+        raise ValueError(
+            "app_verify 设备信息缺少 %s：请传入完整设备画像，"
+            "不允许回退写死的 KB2000" % ", ".join(missing))
     return dev
 
 

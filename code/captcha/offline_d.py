@@ -38,10 +38,20 @@ def trace_from_xys(xys: str) -> str:
     return digest[:idx] + "1" + digest[idx + 1:]
 
 
-def build_env_data(*, ua: str = "", width: int = 360, height: int = 800,
-                   dpr: float = 3, dom: str = "DIV_sDIV_sDIV",
+def build_env_data(*, ua: str, width: int, height: int,
+                   dpr: float, dom: str = "DIV_sDIV_sDIV",
                    dtz: str = "Asia/Shanghai", dje: str | None = None,
                    dmtp: int = 5, rng: random.Random | None = None) -> str:
+    # env 必须按当前设备生成（UA/viewport/dpr 全必填），
+    # 不允许缺省造一台写死的 KB2000 360x800/dpr3。
+    if not str(ua or "").strip():
+        raise ValueError("build_env_data 缺少 ua：必须传当前设备的 WebView UA")
+    if not (isinstance(width, (int, float)) and width > 0
+            and isinstance(height, (int, float)) and height > 0):
+        raise ValueError("build_env_data 缺少有效 width/height（当前设备 viewport）")
+    if not (isinstance(dpr, (int, float)) and dpr > 0):
+        raise ValueError("build_env_data 缺少有效 dpr（当前设备密度）")
+    width, height = int(width), int(height)
     rng = rng or random
     env = {
         "dua": ua,
@@ -77,8 +87,10 @@ def build_env_data(*, ua: str = "", width: int = 360, height: int = 800,
 
 
 def _data_text(value: Any) -> str:
-    if value is None:
-        return build_env_data()
+    if value is None or (isinstance(value, str) and not value.strip()):
+        # 页面没吐 env 时必须由调用方按当前设备生成后传入；
+        # 这里静默造 KB2000 环境会与 dss/viewport 自相矛盾。
+        raise ValueError("页面载荷缺少 env data：须按当前设备 build_env_data 后传入")
     if isinstance(value, str):
         return value
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False)

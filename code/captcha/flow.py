@@ -58,21 +58,28 @@ class SolveResult:
         return out
 
 
-def _dsf_for_device(device: dict, fallback: float = 3.0) -> float:
+def _dsf_for_device(device: dict) -> float:
     dss = str(device.get("dss") or "")
     try:
         return float(dss.rsplit(",", 1)[1])
     except Exception:
-        return float(device.get("dsf") or fallback)
+        value = device.get("dsf")
+        if isinstance(value, (int, float)) and value > 0:
+            return float(value)
+        raise ValueError("设备缺少 dss/dsf：无法确定屏幕密度，不允许回退 KB2000 的 3.0")
 
 
-def _viewport_for_device(device: dict, fallback: tuple[int, int] = (360, 800)) -> tuple[int, int]:
+def _viewport_for_device(device: dict) -> tuple[int, int]:
     dss = str(device.get("dss") or "")
     try:
         w, h, dsf = [float(x) for x in dss.split(",")[:3]]
+        if w <= 0 or h <= 0 or dsf <= 0:
+            raise ValueError(dss)
         return int(round(w / dsf)), int(round(h / dsf))
     except Exception:
-        return fallback
+        raise ValueError(
+            "设备缺少有效 dss(w,h,density)：无法确定 viewport，"
+            "不允许回退 KB2000 的 360x800")
 
 
 def _save_challenge(challenge: Challenge, workdir: str | Path | None) -> dict:

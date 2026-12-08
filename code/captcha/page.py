@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .constants import CAPTCHA_PAGE_URL, SLIDE_IMG_W, WEBVIEW_UA
+from .constants import CAPTCHA_PAGE_URL, SLIDE_IMG_W, webview_ua_for_device
 from .errors import PageBridgeError
 from .models import unwrap_response
 
@@ -240,14 +240,11 @@ def _gpu_for_device(info: dict) -> tuple[str, str]:
     soc = str(info.get("soc") or "").strip().lower()
     if soc in _GPU_BY_SOC:
         return _GPU_BY_SOC[soc]
-    hint = str(info.get("dhw") or "").strip().lower()
-    if hint == "mtk":
-        return ("ARM", "Mali-G610 MC6")
-    if hint == "exynos":
-        return ("Samsung", "Xclipse 530")
-    if hint in ("google", "kirin"):
-        return ("ARM", "Mali-G715")
-    return ("Qualcomm", "Adreno (TM) 640")
+    # 未知 SoC 直接报错：静默回退 Adreno 640（KB2000 的 GPU）会与
+    # 当前机型自相矛盾。新机型请先在 _GPU_BY_SOC 里补真实 GPU。
+    raise ValueError(
+        f"未知 SoC「{soc or '(空)'}」(机型 {trait or '(空)'})：请在 "
+        "_GPU_BY_SOC 中补充该机型的真实 GPU，不允许回退 KB2000 的 Adreno 640")
 
 
 def _device_memory_gb(info: dict) -> int:
@@ -317,9 +314,6 @@ def _env_shim(device_info: dict | None = None, *,
 """ % {"memory": memory, "cores": cores,
        "vendor": json.dumps(vendor), "renderer": json.dumps(renderer)}
 
-
-# 兼容旧引用：无设备信息时即 KB2000 成功样本（8GB 桶 / Adreno 640 / 1080x2400）。
-_ENV_SHIM = _env_shim({"dme": "KB2000", "ram_gb": 12})
 
 _HOOK = r"""
 (function(){
@@ -524,14 +518,15 @@ class PageClickResult:
 class CaptchaPage:
 
     def __init__(self, *, headless: bool = True, viewport: tuple[int, int] = (360, 800),
-                 dsf: float = 3.0, ua: str = WEBVIEW_UA, timeout_ms: int = 45000,
+                 dsf: float = 3.0, ua: str = "", timeout_ms: int = 45000,
                  settle_ms: int = 3200, proxy: str | None = None,
                  device_info: dict | None = None):
         self.headless = headless
         self.device_info = dict(device_info or {})
         self.viewport = viewport
         self.dsf = float(dsf)
-        self.ua = ua
+        # UA 必须跟随当前设备画像；缺机型字段直接报错，不回退写死的 KB2000。
+        self.ua = str(ua or "").strip() or webview_ua_for_device(self.device_info)
         self.proxy = (proxy or os.environ.get("DEWU_CAPTCHA_PROXY")
                       or os.environ.get("HTTPS_PROXY")
                       or os.environ.get("https_proxy") or "")

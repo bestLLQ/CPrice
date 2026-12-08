@@ -87,8 +87,10 @@ def run(out_dir, session, spu, sku, vlm_mode, device, retry_waits=(0, 60)):
     sk = session.headers.get("SK") or session.headers.get("sk") or ""
     print("    sessionId=%s... type_hint=%s" % (sid[:16], data.get("type")))
 
+    ua = _ua(session)
+    device["app_ua"] = ua
     resp, info = app_call(sid, sk, device, no=str(data.get("no") or "1"),
-                          type_value=str(data.get("type") or "0"), ua=_ua(session))
+                          type_value=str(data.get("type") or "0"), ua=ua)
     (session_dir / "app_call.json").write_text(
         json.dumps(resp, ensure_ascii=False, indent=1), encoding="utf-8")
     if resp.get("code") != 1:
@@ -101,7 +103,8 @@ def run(out_dir, session, spu, sku, vlm_mode, device, retry_waits=(0, 60)):
                              user_id=str(device.get("userid") or ""),
                              workdir=session_dir / "challenge",
                              vlm_mode=vlm_mode,
-                             vlm_config=vlm_config_for(vlm_mode))
+                             vlm_config=vlm_config_for(vlm_mode),
+                             ua=ua)
     vr = result.response or {}
     print("[3] verify code=%s msg=%s d=%d chars target=%s"
           % (vr.get("code"), vr.get("msg"), result.d_len,

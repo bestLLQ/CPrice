@@ -106,6 +106,16 @@ def main(argv: list[str] | None = None) -> int:
     # app_version 必须一致，不能一个 5.83 一个 5.72（设备 JSON 可显式覆盖）。
     dev.setdefault("app_version", "5.72.0")
     dev.setdefault("bav", dev["app_version"])
+    # 设备身份字段必须由 --device JSON 提供（完整画像），缺失直接报错；
+    # 严禁静默回退写死的 KB2000——回退设备与业务请求矛盾必被判失败。
+    missing = [k for k in ("dme", "dbra", "dss", "iaid", "android_version",
+                           "build_id") if not str(dev.get(k) or "").strip()]
+    if missing:
+        print("[!] --device 设备 JSON 缺少 %s；请提供完整设备画像"
+              "（不回退 KB2000）" % ", ".join(missing), file=sys.stderr)
+        return 2
+    dev.setdefault("device_trait", dev["dme"])
+    dev.setdefault("device_brand", dev["dbra"])
     # app_call 与 app_verify 同 UA（跟随设备画像，不写死 KB2000）。
     cli_ua = str(dev.get("app_ua") or "").strip() or app_ua_for_device(dev)
     sk = args.sk or str(dev.get("sk") or "")

@@ -34,12 +34,23 @@ CAPTCHA_SDK_VERSION = "1.3.1.250613"
 SLIDE_IMG_W = 260
 SLIDE_IMG_H = 160
 
-APP_UA = "Dalvik/2.1.0 (Linux; U; Android 14; KB2000 Build/UKQ1.230924.001)"
-WEBVIEW_UA = (
-    "Mozilla/5.0 (Linux; Android 14; KB2000 Build/UKQ1.230924.001; wv) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
-    "Chrome/74.0.3729.185 Mobile Safari/537.36"
-)
+# 机型字段一律来自当前设备画像，缺失即报错；
+# 严禁静默回退 KB2000——回退出来的设备与 app_call/业务请求自相矛盾，
+# 比直接失败更糟（会被风控判「校验失败」）。
+
+
+def _device_model_android_build(dev: dict) -> tuple[str, str, str]:
+    model = str(dev.get("dme") or dev.get("device_trait") or "").strip()
+    android = str(dev.get("android_version") or "").strip()
+    build_id = str(dev.get("build_id") or "").strip()
+    missing = [k for k, v in (("dme/device_trait", model),
+                              ("android_version", android),
+                              ("build_id", build_id)) if not v]
+    if missing:
+        raise ValueError(
+            "captcha 设备信息缺少 %s：请传入完整设备画像，"
+            "不允许回退写死的 KB2000" % ", ".join(missing))
+    return model, android, build_id
 
 
 def app_ua_for_device(device: dict | None = None) -> str:
@@ -47,9 +58,7 @@ def app_ua_for_device(device: dict | None = None) -> str:
     explicit = str(dev.get("app_ua") or "").strip()
     if explicit:
         return explicit
-    model = str(dev.get("dme") or dev.get("device_trait") or "KB2000")
-    android = str(dev.get("android_version") or "14")
-    build_id = str(dev.get("build_id") or "UKQ1.230924.001")
+    model, android, build_id = _device_model_android_build(dev)
     return f"Dalvik/2.1.0 (Linux; U; Android {android}; {model} Build/{build_id})"
 
 
@@ -58,9 +67,7 @@ def webview_ua_for_device(device: dict | None = None) -> str:
     explicit = str(dev.get("webview_ua") or "").strip()
     if explicit:
         return explicit
-    model = str(dev.get("dme") or dev.get("device_trait") or "KB2000")
-    android = str(dev.get("android_version") or "14")
-    build_id = str(dev.get("build_id") or "UKQ1.230924.001")
+    model, android, build_id = _device_model_android_build(dev)
     return (
         f"Mozilla/5.0 (Linux; Android {android}; {model} Build/{build_id}; wv) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
@@ -78,19 +85,21 @@ CAPTCHA_TYPES = {
 }
 SUPPORTED_TYPES = frozenset({0, 1, 2, 3, 5})
 
+# 仅协议常量可给默认值；设备身份字段（dss/bav/dme/dbra/dhw/iaid）
+# 必须由调用方按当前画像传入，缺失即报错，不回退 KB2000。
 DEVICE_PLACEHOLDER = {
     "a": "1",
     "bcn": "dewu",
-    "dss": "1080,2400,3.0",
-    "bav": APP_VERSION,
+    "dss": "",
+    "bav": "",
     "bcv": CAPTCHA_SDK_VERSION,
     "webp": "1",
-    "dme": "KB2000",
-    "dbra": "OnePlus",
+    "dme": "",
+    "dbra": "",
     "nabi": "arm64-v8a",
-    "dhw": "qcom",
+    "dhw": "",
     "dsb": "4296",
-    "iaid": DEFAULT_UUID,
+    "iaid": "",
     "mf": "3,1,0,0",
     "lism": "0",
     "lisr": "0",

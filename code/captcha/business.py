@@ -47,15 +47,21 @@ class BusinessIdentity:
     shumeiid_fingerprint: str = DEFAULT_SHUMEIID_FINGERPRINT
     ipvx: str = DEFAULT_IPVX
     rtk: str = ""
-    device_trait: str = "KB2000"
-    device_brand: str = "OnePlus"
-    android_version: str = "14"
-    build_id: str = "UKQ1.230924.001"
+    # 机型字段必须来自当前设备画像；空值即报错，不回退写死的 KB2000。
+    device_trait: str = ""
+    device_brand: str = ""
+    android_version: str = ""
+    build_id: str = ""
     app_version: str = APP_VERSION
 
     @classmethod
     def from_device(cls, device: dict, sk: str) -> "BusinessIdentity":
-        uuid = str(device.get("uuid") or DEFAULT_UUID)
+        # uuid/iaid 必须是当前设备身份；缺失即报错，不回退默认设备。
+        uuid = str(device.get("uuid") or device.get("iaid") or "").strip()
+        if not uuid:
+            raise ValueError(
+                "sendCaptcha 缺少设备 uuid/iaid：请传入完整设备画像，"
+                "不允许回退默认设备")
         fingerprint = str(
             device.get("shumeiid_fingerprint")
             or (DEFAULT_SHUMEIID_FINGERPRINT if uuid == DEFAULT_UUID else "")
@@ -79,12 +85,25 @@ class BusinessIdentity:
             shumeiid_fingerprint=fingerprint,
             ipvx=str(device.get("ipvx") or DEFAULT_IPVX),
             rtk=str(device.get("rtk") or ""),
-            device_trait=str(device.get("device_trait") or "KB2000"),
-            device_brand=str(device.get("device_brand") or "OnePlus"),
-            android_version=str(device.get("android_version") or "14"),
-            build_id=str(device.get("build_id") or "UKQ1.230924.001"),
+            device_trait=str(device.get("device_trait")
+                             or device.get("dme") or "").strip(),
+            device_brand=str(device.get("device_brand")
+                             or device.get("dbra") or "").strip(),
+            android_version=str(device.get("android_version") or "").strip(),
+            build_id=str(device.get("build_id") or "").strip(),
             app_version=str(device.get("app_version") or APP_VERSION),
         )
+
+    def require_device(self) -> "BusinessIdentity":
+        """sendCaptcha 前校验机型字段齐全；缺失即报错，不回退 KB2000。"""
+        missing = [k for k in ("device_trait", "device_brand",
+                               "android_version", "build_id")
+                   if not str(getattr(self, k) or "").strip()]
+        if missing:
+            raise ValueError(
+                "sendCaptcha 设备信息缺少 %s：请传入完整设备画像，"
+                "不允许回退写死的 KB2000" % ", ".join(missing))
+        return self
 
 
 def make_user_name(phone: str) -> str:
@@ -184,19 +203,22 @@ def _headers(identity: BusinessIdentity, has_body_enc: bool = True,
     return headers
 
 
-def _send_captcha_concat(mobile: str, country_code: int, ts: str, uuid: str) -> str:
+def _send_captcha_concat(mobile: str, country_code: int, ts: str, uuid: str,
+                         app_version: str = APP_VERSION) -> str:
     return _concat({
         "cipherParam": "mobile", "countryCode": str(country_code), "loginToken": "",
         "mobile": mobile, "msgType": "0", "platform": "android", "riskTypeId": "1",
-        "timestamp": ts, "typeId": "1", "uuid": uuid, "v": APP_VERSION,
+        "timestamp": ts, "typeId": "1", "uuid": uuid, "v": app_version,
     })
 
 
 def send_captcha(phone: str, identity: BusinessIdentity, country_code: int = 86,
                  timeout: int = 30) -> tuple[dict, int, dict]:
+    identity.require_device()
     ts = str(int(time.time() * 1000))
     mobile = make_user_name(phone)
-    concat = _send_captcha_concat(mobile, country_code, ts, identity.uuid)
+    concat = _send_captcha_concat(mobile, country_code, ts, identity.uuid,
+                                  identity.app_version)
     sign = make_new_sign(concat)
     plain = (f"msgType=0&typeId=1&riskTypeId=1&mobile={mobile}&countryCode={country_code}"
              f"&cipherParam=mobile&sign={sign}")

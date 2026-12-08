@@ -191,10 +191,13 @@ def profile_device_hints(profile):
 
     只用于浏览器侧（webview UA / navigator / WebGL / screen）；
     app_call / app_verify 的明文按白名单取字段，这些额外键不会外发。
+    soc/ram/机型/系统版本/build_id 必填：缺失直接报错，
+    不允许静默回退 KB2000 的 GPU/内存/UA。
     """
     hints = {}
-    for key in ("soc", "ram_gb", "screen_width", "screen_height",
-                "screen_dpi", "screen_density", "android_version", "build_id"):
+    for key in ("soc", "ram_gb", "android_version", "build_id"):
+        hints[key] = _profile_required(profile, key)
+    for key in ("screen_width", "screen_height", "screen_dpi", "screen_density"):
         value = profile.get(key)
         if value not in (None, ""):
             hints[key] = value

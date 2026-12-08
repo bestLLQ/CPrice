@@ -63,7 +63,8 @@ def _setup(monkeypatch, tmp_path, verify_responses):
     monkeypatch.setattr(login572, "android_ua", lambda *_a: "ua-test")
     monkeypatch.setattr(captcha_guard, "_identity", lambda: (
         {"uuid": "u" * 32, "sk": "sk-x", "user_id": 1},
-        {"device_trait": "KB2000", "device_brand": "OnePlus", "soc": "sd865"},
+        {"device_trait": "KB2000", "device_brand": "OnePlus", "soc": "SM8250",
+         "ram_gb": 12, "android_version": "14", "build_id": "UKQ1.230924.001"},
     ))
     monkeypatch.setattr(captcha_guard, "effective_vlm_config", lambda: None)
     monkeypatch.setattr(captcha_guard, "_runs_dir", lambda: tmp_path)
@@ -196,8 +197,11 @@ def test_login_first_reject_then_new_challenge_passes(monkeypatch, tmp_path):
     monkeypatch.setattr(login572, "_profile_required", lambda *_a: "sd865")
     ident = {"uuid": "u" * 32, "sk": "sk-x", "device_trait": "KB2000",
              "device_brand": "OnePlus"}
-    out = login572.solve_485("sid-abc", ident, {"soc": "sd865"},
-                             vlm_config=SimpleNamespace(configured=False))
+    out = login572.solve_485(
+        "sid-abc", ident,
+        {"soc": "SM8250", "ram_gb": 12, "android_version": "14",
+         "build_id": "UKQ1.230924.001"},
+        vlm_config=SimpleNamespace(configured=False))
     assert out["ok"] is True
     assert calls["app_call"] == 1
     assert len(calls["solve"]) == 2
