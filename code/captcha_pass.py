@@ -33,7 +33,7 @@ from captcha.vlm import VlmConfig, local_config_path  # noqa: E402
 
 DEVICE = {
     "a": "1", "bcn": "dewu",
-    "bav": "5.83.0", "bcv": "1.3.1.250613", "webp": "1",
+    "bav": "5.72.0", "bcv": "1.3.1.250613", "webp": "1",
     "nabi": "arm64-v8a", "dhw": "qcom",
     "dsb": "4296", "iaid": "152ccbca2a112f3b", "mf": "3,1,0,0",
     "lism": "0", "lisr": "0", "lish": "0", "bssm": "",

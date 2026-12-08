@@ -70,10 +70,9 @@ def default_data_dir():
 
 VERSION = "5.72.0"
 APP_BUILD = "5.72.0.10"
-# captcha SDK 上报的 bav 独立于业务版本：所有实弹通过样本（登录 type5、
-# 业务旋转 type2、11-02 批量实验）bav 一律 5.83.0；传业务 5.72.0 会被
-# 风控判「校验失败」。此处必须与 captcha/constants.APP_VERSION 保持一致。
-CAPTCHA_BAV = "5.83.0"
+# captcha 过码 bav 必须与业务版本一致（5.72.0），不能走 5.83.0，
+# 否则与业务请求签名/设备指纹版本不一致会被风控拦截。
+CAPTCHA_BAV = VERSION
 # 已实弹验证的 captcha dss 基线（真机抓包值）。dss 决定验证码页面
 # viewport/dsf 与拖动距离映射，不能直接用画像的 dpi/160 密度：
 # KB2000 420dpi -> 2.625 会得到 411x914 viewport，旋转/滑块角度→CSS

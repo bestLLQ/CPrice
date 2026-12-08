@@ -87,7 +87,7 @@ def test_business_first_reject_then_new_challenge_passes(monkeypatch, tmp_path):
 
 
 def test_business_dev_matches_proven_baseline(monkeypatch, tmp_path):
-    """bav/dss 必须与全部实弹成功样本一致，不能回退到业务版本/画像密度。"""
+    """bav 跟随业务版本 5.72.0；dss 用 KB2000 实弹基线 3.0。"""
     guard, calls = _setup(monkeypatch, tmp_path, [
         {"code": 1, "msg": "验证成功"},
     ])
@@ -95,7 +95,7 @@ def test_business_dev_matches_proven_baseline(monkeypatch, tmp_path):
     assert out["ok"] is True
     assert calls["dev"], "应记录到 dev 参数"
     for dev in calls["dev"]:
-        assert dev["bav"] == "5.83.0"
+        assert dev["bav"] == "5.72.0"
         assert dev["dss"] == "1080,2400,3.0"
 
 
@@ -202,5 +202,5 @@ def test_login_first_reject_then_new_challenge_passes(monkeypatch, tmp_path):
     assert len(calls["solve"]) == 2
     assert calls["solve"][1].no == "2"
     for dev in calls["dev"]:
-        assert dev["bav"] == "5.83.0"
+        assert dev["bav"] == "5.72.0"
         assert dev["dss"] == "1080,2400,3.0"

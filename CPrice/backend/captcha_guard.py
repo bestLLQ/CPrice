@@ -131,8 +131,9 @@ def solve_business_485(body: dict[str, Any], sk: str = "", ua: str = "") -> dict
     if not sk:
         sk = str(st.get("sk") or prof.get("sk") or "")
     dev = {
-        # bav/dss 必须与实弹成功样本一致（5.83.0 + KB2000 dss 3.0），
-        # 不能用业务 5.72.0 / 画像 dpi 密度，否则答案被风控判「校验失败」。
+        # bav 跟随业务版本 5.72.0；dss 用 KB2000 实弹基线 3.0（画像
+        # 420dpi→2.625 会把 viewport 从 360x800 改成 411x914，导致
+        # 旋转/滑块角度→CSS 位移映射偏移，答案被系统性判错）。
         "a": "1", "bcn": "dewu", "dss": login572.captcha_dss(prof),
         "bav": login572.CAPTCHA_BAV, "bcv": "1.3.1.250613", "webp": "1",
         "dme": prof["device_trait"], "dbra": prof["device_brand"],
