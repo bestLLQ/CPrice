@@ -193,11 +193,29 @@ def summarize_sold_history(sold_data: dict[str, Any] | None) -> dict[str, Any]:
         if idx >= max(0, len(pt_list) - 30):
             trend_30d_prices.append(p)
 
+    # 最近一次成交距今 / 近N天成交件数：以每条记录自己的距今小时数统计，
+    # 不依赖列表排序方向（min=最新，max=第100件耗时）。
+    row_hours = [parse_time_ago_hours(
+        str(r.get("formatTime") or r.get("soldTime") or r.get("createTime") or ""))
+        for r in sold_list]
+    row_hours = [h for h in row_hours if h is not None]
+    latest_sold_hours = min(row_hours) if row_hours else None
+    if sold_100_hours is None and row_hours:
+        sold_100_hours = max(row_hours)
+    sold_7d_count = sum(1 for h in row_hours if h <= 7 * 24)
+    sold_30d_count = sum(1 for h in row_hours if h <= 30 * 24)
+    # 近100件成交里的最低成交价（用户确认的安全边际基准）。
+    sold_min = min(hist_prices) if hist_prices else None
+
     hist_base = trend_180d_prices or hist_prices
     return {
         "sold_count": sold_count,
         "sold_100_text": sold_100_text,
         "sold_100_hours": sold_100_hours,
+        "sold_min": sold_min,
+        "latest_sold_hours": latest_sold_hours,
+        "sold_7d_count": sold_7d_count,
+        "sold_30d_count": sold_30d_count,
         "hist_max": max(hist_base) if hist_base else None,
         "hist_min": min(hist_base) if hist_base else None,
         "hist_avg": round(sum(hist_base) / len(hist_base), 2) if hist_base else None,
@@ -324,10 +342,15 @@ def _ref_buy_price(row: dict[str, Any]) -> float | None:
 def apply_history_to_row(row: dict[str, Any], hist: dict[str, Any]) -> None:
     """Merge sold/history metrics into an existing sourcing row and refresh low-price tags."""
     for key in ("sold_count", "sold_100_text", "sold_100_hours",
+                "sold_min", "latest_sold_hours", "sold_7d_count", "sold_30d_count",
                 "hist_max", "hist_min", "hist_avg", "low_30d", "low_180d"):
         row[key] = hist.get(key)
 
     ref_buy = _ref_buy_price(row)
+    # 安全边际 = 近100件成交最低价 − 当前扫货价（用户确认口径，不用日均价）。
+    sold_min = hist.get("sold_min")
+    row["safety_margin"] = (round(sold_min - ref_buy, 2)
+                            if sold_min is not None and ref_buy is not None else None)
     low_30d = hist.get("low_30d")
     low_180d = hist.get("low_180d")
     row["is_30d_low"] = bool(ref_buy is not None and low_30d is not None and ref_buy <= low_30d * 1.01)
@@ -437,6 +460,52 @@ def fetch_sold_history_detail(spu_id: int, limit: int = 100, history_day: int = 
     result["sku_id"] = sku_id
     _history_cache[key] = (time.time(), result)
     return dict(result)
+
+
+def fetch_bargain_records(spu_id: int, sku_id: int) -> dict[str, Any]:
+    """还价成交记录 + 当前还价队列（querySkuRecord，PRD 模块C）。
+
+    deals: 每条含价格(元)、成交距今文案/小时数、匹配耗时文案；
+    queue: 当前排队还价（价格、件数）。
+    """
+    from dewu572 import api
+
+    sess = dewu_bridge.get_session()
+    resp = dewu_bridge._unwrap(api.query_sku_record(sess, int(sku_id), spu_id=int(spu_id)))
+    dewu_bridge._raise_if_blocked(resp, "还价成交记录")
+    data = (resp.get("data") or {}) if isinstance(resp, dict) else {}
+
+    deals: list[dict[str, Any]] = []
+    for it in (data.get("dealBuyRangeList") or []):
+        if not isinstance(it, dict):
+            continue
+        desc = str(it.get("dealBuyTimeDesc") or "")
+        deals.append({
+            "price": dewu_bridge._fen_to_yuan(it.get("wantBuyPrice")),
+            "deal_time_desc": desc,
+            "deal_hours_ago": parse_time_ago_hours(desc),
+            "create_time": it.get("createTime") or "",
+            "order_create_time": it.get("orderCreateTime") or "",
+            "match_cost_label": str(it.get("matchCostTimeLabel") or ""),
+        })
+
+    queue: list[dict[str, Any]] = []
+    for it in (data.get("wantBuyRangeList") or []):
+        if not isinstance(it, dict):
+            continue
+        queue.append({
+            "price": dewu_bridge._fen_to_yuan(it.get("wantBuyPrice")),
+            "num": it.get("wantBuyNum"),
+            "label": str(it.get("label") or ""),
+        })
+
+    return {
+        "spu_id": int(spu_id),
+        "sku_id": int(sku_id),
+        "tips": str(data.get("wantBuyRangeTipsText") or ""),
+        "deals": deals,
+        "queue": queue,
+    }
 
 
 def apply_bargain_to_row(row: dict[str, Any], info: dict[str, Any]) -> None:
@@ -568,6 +637,68 @@ def _extract_tier_prices(channel: dict[str, Any], md_channels: list[dict[str, An
     return sorted(prices)
 
 
+DEFAULT_SOURCING_RULES = {
+    # 车1 断层车：国内(普通或闪电)库存≤N件 且 近100件成交耗时≤X小时
+    "break_stock_max": 1,
+    "break_sold_hours_max": 720.0,   # 30天
+    # 车2 闪电普通价差车：价差≥X% 且 高价侧近N天内有成交
+    "lightning_gap_pct_min": 20.0,
+    "lightning_deal_days": 7,
+    # 车3 码数断层车：目标码≤两侧相邻码均价×(1−X%) 且 库存≤N件
+    "size_dip_pct_min": 20.0,
+    "size_dip_stock_max": 4,
+}
+
+
+def normalize_sourcing_rules(raw: Any) -> dict[str, Any]:
+    out = dict(DEFAULT_SOURCING_RULES)
+    if isinstance(raw, dict):
+        for key, default in DEFAULT_SOURCING_RULES.items():
+            try:
+                val = float(raw.get(key, default))
+            except (TypeError, ValueError):
+                continue
+            if key.endswith("_max") or key == "lightning_deal_days":
+                val = max(0.0, val)
+            else:
+                val = max(0.0, min(95.0, val))
+            out[key] = int(val) if key in ("break_stock_max", "lightning_deal_days", "size_dip_stock_max") else val
+    return out
+
+
+_SIZE_ORDER = {"XXXS": 0, "XXS": 1, "XS": 2, "S": 3, "M": 4, "L": 5,
+               "XL": 6, "XXL": 7, "XXXL": 8, "XXXXL": 9}
+
+
+def size_sort_key(size_text: str) -> tuple[int, float, str]:
+    """Sort sizes numerically (36/36.5/42 1/3) or by letter order (S/M/L/XL)."""
+    t = str(size_text or "").strip().upper()
+    # '42 1/3' 形式：主数字 + 分数部分
+    fm = re.search(r"(\d+)\s+(\d+)/(\d+)", t)
+    if fm:
+        num = float(fm.group(1)) + float(fm.group(2)) / max(1.0, float(fm.group(3)))
+        return (0, num, t)
+    m = re.search(r"(\d+(?:\.\d+)?)", t)
+    if m:
+        return (0, float(m.group(1)), t)
+    letter = re.search(r"X{0,4}[SML]\b|XXXXL|XXXL|XXL|XL|XS|XXS|XXXS", t)
+    if letter and letter.group(0) in _SIZE_ORDER:
+        return (1, float(_SIZE_ORDER[letter.group(0)]), t)
+    return (2, 0.0, t)
+
+
+def split_color_size(size_label: str) -> tuple[str, str]:
+    """Split '蓝色 / XL' or '白棕色 42.5' into (color, size) for matrix grouping."""
+    text = str(size_label or "").strip()
+    size = parse_sold_size(text)
+    color = text
+    if size and text.endswith(size):
+        color = text[: len(text) - len(size)].strip(" /|-·")
+    # 纯尺码（无颜色前缀）时颜色置空：同 SPU 各码共享一个空颜色组，
+    # 相邻码对比与规格矩阵才能正确分组。
+    return (color, size or text)
+
+
 def analyze_spu_sourcing(
     spu_id: int,
     search_item: dict[str, Any],
@@ -575,10 +706,12 @@ def analyze_spu_sourcing(
     mode: str = "overseas",
     max_skus: int = 5,
     gap_seconds: float = 1.0,
+    rules: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Analyze a single SPU across its top SKUs for Overseas / Domestic / Bargain sourcing."""
     from dewu572 import api
 
+    rules = normalize_sourcing_rules(rules)
     sess = dewu_bridge.get_session()
     title = str(search_item.get("title") or search_item.get("spuTitle") or "")
     image_url = str(search_item.get("logoUrl") or "")
@@ -621,7 +754,10 @@ def analyze_spu_sourcing(
                     for k in ("pvFirstStart", "pvSecondStart", "pvThirdStart", "skuProp", "size")
                     if str(s.get(k) or "").strip()
                 ]
-                skus.append({"sku_id": sid, "size": " / ".join(dict.fromkeys(pv_parts)) or str(sid)})
+                size_label = " / ".join(dict.fromkeys(pv_parts)) or str(sid)
+                color, size_only = split_color_size(size_label)
+                skus.append({"sku_id": sid, "size": size_label,
+                             "color": color, "size_only": size_only})
     except RuntimeError:
         raise
     except Exception:
@@ -629,7 +765,23 @@ def analyze_spu_sourcing(
 
     if not skus:
         for sid, row in sku_table_map.items():
-            skus.append({"sku_id": sid, "size": row.get("size") or str(sid)})
+            size_label = row.get("size") or str(sid)
+            color, size_only = split_color_size(size_label)
+            skus.append({"sku_id": sid, "size": size_label,
+                         "color": color, "size_only": size_only})
+
+    # 规格矩阵（颜色×码数，每格价格）：来自卖家标价表，覆盖全部 SKU（不受 max_skus 限制）。
+    spec_matrix: dict[str, list[dict[str, Any]]] = {}
+    for srow0 in (seller_ch.get("sku_table") or []):
+        label = str(srow0.get("size") or srow0.get("sku_id"))
+        color0, size0 = split_color_size(label)
+        spec_matrix.setdefault(color0, []).append({
+            "sku_id": srow0.get("sku_id"), "size": size0,
+            "normal_price": srow0.get("normal_price"),
+            "lightning_price": srow0.get("lightning_price"),
+        })
+    for rows0 in spec_matrix.values():
+        rows0.sort(key=lambda x: size_sort_key(x["size"]))
 
     # 3) Sales velocity per SKU：每个规格查自己的近100件成交（弹窗与行内统计同源）。
     #    结果写入 _history_cache，点「查看」弹窗时 0 请求秒开。
@@ -644,6 +796,7 @@ def analyze_spu_sourcing(
         dewu_bridge._raise_if_blocked(sold_resp, f"近100件成交({scope})")
         sold_data = (sold_resp.get("data") or {}) if isinstance(sold_resp, dict) else {}
         h = summarize_sold_history(sold_data)
+        h["_raw_list"] = [r for r in (sold_data.get("list") or []) if isinstance(r, dict)]
         detail = _build_sold_history_detail(spu_id, sold_data)
         detail["sku_id"] = sid
         _history_cache[(int(spu_id), int(sid), 100, 180)] = (time.time(), detail)
@@ -676,8 +829,8 @@ def analyze_spu_sourcing(
         dom_lightning_income = srow.get("lightning_income")
         dom_instant_income = srow.get("instant_income")
 
-        # 4) buy_layer_multi(num=5) for overseas & domestic buyer prices, stock, and 1st/2nd/3rd ranks
-        requested_qty = 5
+        # 4) buy_layer_multi(num=10)：海外/国内买家价、库存、第1~10件逐件价格排位（PRD 封顶10件）
+        requested_qty = 10
         multi_resp = dewu_bridge._unwrap(api.buy_layer_multi(sess, sid, spu_id, num=requested_qty))
         dewu_bridge._raise_if_blocked(multi_resp, "购买渠道")
         mdata = (multi_resp.get("data") or {}) if isinstance(multi_resp, dict) else {}
@@ -693,6 +846,9 @@ def analyze_spu_sourcing(
         domestic_ranks: list[float] = []
         domestic_stock: int | None = None
         lightning_buy_ranks: list[float] = []
+        lightning_stock: int | None = None
+        normal_buy_ranks: list[float] = []
+        normal_stock: int | None = None
 
         for ch in (mdata.get("tradeChannelInfoList") or []):
             if not isinstance(ch, dict):
@@ -720,10 +876,15 @@ def analyze_spu_sourcing(
                 if tiers and (not domestic_ranks or tiers[0] < domestic_ranks[0]):
                     domestic_ranks = tiers
                     domestic_stock = ch_stock
-                # 闪电直发购买渠道（tradeType=2 / 名称带「闪电」）。
-                if (tt == 2 or "闪电" in cname) and tiers and (
-                        not lightning_buy_ranks or tiers[0] < lightning_buy_ranks[0]):
-                    lightning_buy_ranks = tiers
+                # 闪电直发 / 普通发货购买渠道分开统计（价格排位 + 剩余库存，PRD 分渠道筛选）。
+                if tt == 2 or "闪电" in cname:
+                    if tiers and (not lightning_buy_ranks or tiers[0] < lightning_buy_ranks[0]):
+                        lightning_buy_ranks = tiers
+                        lightning_stock = ch_stock
+                elif tt == 0 or "普通" in cname:
+                    if tiers and (not normal_buy_ranks or tiers[0] < normal_buy_ranks[0]):
+                        normal_buy_ranks = tiers
+                        normal_stock = ch_stock
 
         overseas_price = overseas_ranks[0] if overseas_ranks else None
         overseas_2nd = overseas_ranks[1] if len(overseas_ranks) >= 2 else None
@@ -788,13 +949,86 @@ def analyze_spu_sourcing(
         else:
             buy_cost = dom_normal_price or dom_buy_1st
 
+        # 闪普价差：优先买家购买价（PRD 口径=购买单页面闪电/普通购买价），
+        # 缺买家渠道数据时回退卖家标价。
+        ln_buy = lightning_buy_ranks[0] if lightning_buy_ranks else dom_lightning_price
+        nm_buy = normal_buy_ranks[0] if normal_buy_ranks else dom_normal_price
         lightning_normal_gap = None
-        if dom_lightning_price and dom_normal_price:
-            lightning_normal_gap = round(dom_lightning_price - dom_normal_price, 2)
+        lightning_normal_gap_pct = None
+        if ln_buy and nm_buy:
+            lightning_normal_gap = round(ln_buy - nm_buy, 2)
+            base = min(ln_buy, nm_buy)
+            if base > 0:
+                lightning_normal_gap_pct = round(abs(lightning_normal_gap) / base * 100.0, 2)
 
+        # 码数断层：同色系相邻码（按尺码排序取左右邻居）均价对比，PRD 车3口径；
+        # 无颜色分组数据时回退全码中位数近似。
         size_dip_gap = None
-        if peer_median and dom_normal_price and dom_normal_price < peer_median:
+        size_dip_pct = None
+        neighbor_avg = None
+        color_key = sku.get("color") or ""
+        size_key = sku.get("size_only") or size
+        peers = [r for r in sku_table_map.values()
+                 if r.get("normal_price") and int(r.get("sku_id") or 0) != sid
+                 and split_color_size(str(r.get("size") or ""))[0] == color_key]
+        peers.sort(key=lambda r: size_sort_key(split_color_size(str(r.get("size") or ""))[1]))
+        my_key = size_sort_key(size_key)
+        left = [r for r in peers if size_sort_key(split_color_size(str(r.get("size") or ""))[1]) < my_key]
+        right = [r for r in peers if size_sort_key(split_color_size(str(r.get("size") or ""))[1]) > my_key]
+        neighbors = ([left[-1]] if left else []) + ([right[0]] if right else [])
+        if neighbors and dom_normal_price:
+            neighbor_avg = round(sum(r["normal_price"] for r in neighbors) / len(neighbors), 2)
+            if dom_normal_price < neighbor_avg:
+                size_dip_gap = round(neighbor_avg - dom_normal_price, 2)
+                size_dip_pct = round(size_dip_gap / neighbor_avg * 100.0, 2)
+        elif peer_median and dom_normal_price and dom_normal_price < peer_median:
             size_dip_gap = round(peer_median - dom_normal_price, 2)
+            size_dip_pct = round(size_dip_gap / peer_median * 100.0, 2)
+
+        # 安全边际 = 近100件成交最低价 − 当前扫货价（用户确认口径）。
+        # 参考买入价与 _ref_buy_price/apply_history_to_row 同口径：
+        # overseas→海外价、bargain→推荐还价、domestic→卖家普通标价，缺失回退买家第1名。
+        sold_min = hist.get("sold_min")
+        ref_cost = buy_cost if mode != "domestic" else (dom_normal_price or dom_buy_1st)
+        ref_cost = ref_cost or dom_buy_1st
+        safety_margin = (round(sold_min - ref_cost, 2)
+                         if sold_min is not None and ref_cost is not None else None)
+
+        # ---- 三种车型判定（PRD 模块B，阈值可配）----
+        car_types: list[str] = []
+        # 车1 断层车：国内(普通/闪电任一)库存≤N 且 近100件耗时≤X小时
+        stock_candidates = [x for x in (normal_stock, lightning_stock, domestic_stock) if x is not None]
+        min_dom_stock = min(stock_candidates) if stock_candidates else None
+        if (min_dom_stock is not None and min_dom_stock <= rules["break_stock_max"]
+                and sold_100_hours is not None and sold_100_hours <= rules["break_sold_hours_max"]):
+            car_types.append("断层车")
+        # 车2 闪电普通价差车：价差≥X% 且 高价侧近N天内有成交
+        if (lightning_normal_gap_pct is not None
+                and lightning_normal_gap_pct >= rules["lightning_gap_pct_min"]):
+            higher_is_lightning = (ln_buy or 0) >= (nm_buy or 0)
+            deal_rows = [r for r in (hist_by_sku.get(sid, {}).get("_raw_list") or [])]
+            # 高价侧成交判定：按订单类型文案区分闪电/普通；无类型信息时用任一近期成交兜底。
+            limit_h = rules["lightning_deal_days"] * 24
+            side_kw = "闪电" if higher_is_lightning else "普通"
+            side_hit = False
+            any_hit = False
+            typed = False
+            for dr in deal_rows:
+                hrs = parse_time_ago_hours(str(dr.get("formatTime") or dr.get("createTime") or ""))
+                if hrs is None or hrs > limit_h:
+                    continue
+                any_hit = True
+                ot = str(dr.get("orderSubTypeName") or "")
+                if ot:
+                    typed = True
+                    if side_kw in ot:
+                        side_hit = True
+            if side_hit or (any_hit and not typed):
+                car_types.append("闪普价差车")
+        # 车3 码数断层车：目标码≤两侧相邻码均价×(1−X%) 且 库存≤N
+        if (size_dip_pct is not None and size_dip_pct >= rules["size_dip_pct_min"]
+                and min_dom_stock is not None and min_dom_stock <= rules["size_dip_stock_max"]):
+            car_types.append("码数断层车")
 
         # Low-price signals (近30天最低 / 近180天最低)
         ref_buy = buy_cost or dom_buy_1st
@@ -802,6 +1036,7 @@ def analyze_spu_sourcing(
         is_180d_low = bool(ref_buy is not None and low_180d is not None and ref_buy <= low_180d * 1.01)
 
         signals: list[str] = []
+        signals.extend(car_types)
         if is_180d_low:
             signals.append("近180天最低")
         elif is_30d_low:
@@ -859,7 +1094,22 @@ def analyze_spu_sourcing(
             "bargain_spread": profit_blocks["bargain_spread"],
             "bargain_profit_pct": profit_blocks["bargain_profit_pct"],
             "lightning_normal_gap": lightning_normal_gap,
+            "lightning_normal_gap_pct": lightning_normal_gap_pct,
             "size_dip_gap": size_dip_gap,
+            "size_dip_pct": size_dip_pct,
+            "neighbor_avg": neighbor_avg,
+            "safety_margin": safety_margin,
+            "sold_min": sold_min,
+            "latest_sold_hours": hist.get("latest_sold_hours"),
+            "sold_7d_count": hist.get("sold_7d_count"),
+            "sold_30d_count": hist.get("sold_30d_count"),
+            "car_types": car_types,
+            "lightning_buy_ranks": lightning_buy_ranks[:10],
+            "normal_buy_ranks": normal_buy_ranks[:10],
+            "overseas_ranks": overseas_ranks[:10],
+            "lightning_stock": lightning_stock,
+            "normal_stock": normal_stock,
+            "spec_matrix": spec_matrix,
             "sold_count": sold_count,
             "sold_100_hours": sold_100_hours,
             "sold_100_text": sold_100_text,

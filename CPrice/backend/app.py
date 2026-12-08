@@ -85,6 +85,8 @@ class SettingsReq(BaseModel):
     max_pages_per_query: int | None = None
     max_products_per_query: int | None = None
     deepseek: DeepSeekSettings | None = None
+    sourcing_rules: dict[str, Any] | None = None          # 三种车型判定阈值（PRD 可调）
+    sourcing_score_weights: dict[str, Any] | None = None  # 综合评分权重 价差/销量/库存/安全边际
 
 
 class SourcingStartReq(BaseModel):
@@ -722,6 +724,7 @@ def _run_sourcing_worker(task_id: str, req: SourcingStartReq) -> None:
                 mode=req.mode,
                 max_skus=max(1, min(15, req.max_skus_per_spu)),
                 gap_seconds=gap,
+                rules=cfg.get("sourcing_rules"),
             )
             for row in rows:
                 db.upsert_sourcing_item(task_id, row)
@@ -838,6 +841,15 @@ def api_sourcing_sold_history(spu_id: int, limit: int = 100, sku_id: int = 0):
         return JSONResponse({"ok": False, "msg": str(exc)}, status_code=502)
 
 
+@app.get("/api/sourcing/bargain-records")
+def api_sourcing_bargain_records(spu_id: int, sku_id: int):
+    """还价成交记录 + 当前还价队列（PRD 模块C：看历史还价成交的价格/距今/匹配耗时）。"""
+    try:
+        return {"ok": True, **sourcing.fetch_bargain_records(int(spu_id), int(sku_id))}
+    except Exception as exc:
+        return JSONResponse({"ok": False, "msg": str(exc)}, status_code=502)
+
+
 @app.post("/api/sourcing/items/refresh-history")
 def api_sourcing_refresh_history(task_id: str | None = None, spu_id: int | None = None):
     """Backfill 近100件销量 / 历史价格 for existing rows.
@@ -880,6 +892,9 @@ def api_sourcing_export(task_id: str | None = None):
         "闪普价差", "尺码凹陷价差", "近100件耗时(h)", "近100件文案",
         "历史最高价", "历史均价", "近30天最低", "近180天最低",
         "还价推荐价", "预计匹配小时数", "24h匹配成功", "还价预估", "机会标签",
+        "车型", "近100件最低成交价", "安全边际", "闪普价差%", "码间价差%",
+        "普通库存", "闪电库存", "最近成交距今(h)", "近7天成交件数", "近30天成交件数",
+        "闪电前10件报价", "普通前10件报价", "海外前10件报价",
     ])
     for r in rows:
         dom_ranks = "/".join(str(x) for x in (r.get("dom_buy_1st"), r.get("dom_buy_2nd"), r.get("dom_buy_3rd")) if x)
@@ -897,6 +912,14 @@ def api_sourcing_export(task_id: str | None = None):
             r.get("hist_max"), r.get("hist_avg"), "是" if r.get("is_30d_low") else "否", "是" if r.get("is_180d_low") else "否",
             r.get("bargain_suggest"), r.get("match_hours"), "是" if r.get("is_24h_match") else "否", r.get("bargain_estimate"),
             " | ".join(r.get("signals") or []),
+            " | ".join(r.get("car_types") or []),
+            r.get("sold_min"), r.get("safety_margin"),
+            r.get("lightning_normal_gap_pct"), r.get("size_dip_pct"),
+            r.get("normal_stock"), r.get("lightning_stock"),
+            r.get("latest_sold_hours"), r.get("sold_7d_count"), r.get("sold_30d_count"),
+            "/".join(str(x) for x in (r.get("lightning_buy_ranks") or [])),
+            "/".join(str(x) for x in (r.get("normal_buy_ranks") or [])),
+            "/".join(str(x) for x in (r.get("overseas_ranks") or [])),
         ])
     bio = io.BytesIO()
     wb.save(bio)

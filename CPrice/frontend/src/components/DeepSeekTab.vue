@@ -56,12 +56,14 @@
           <li>需要本机安装 Playwright Chromium：<code>python -m playwright install chromium</code>。</li>
         </ul>
       </section>
+      <SourcingRulesCard />
     </div>
   </div>
 </template>
 
 <script setup>
 import { onMounted, ref } from 'vue'
+import SourcingRulesCard from './SourcingRulesCard.vue'
 
 const cfg = ref({
   enabled: false,

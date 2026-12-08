@@ -1017,9 +1017,9 @@ def test_task_start_accepts_user_request_gap(monkeypatch):
 
 def test_clear_pricing_data_and_keep_current_task(tmp_path, monkeypatch):
     """开始新核价任务清空旧品牌核价数据；keep_task_id 保留当前任务。"""
-    from backend import db
+    from backend import db, paths
 
-    monkeypatch.setattr(db, "db_file", lambda: tmp_path / "t.db")
+    monkeypatch.setattr(paths, "db_file", lambda: tmp_path / "t.db")
     db.init_db()
     db.create_task("old1", ["Nike"], [])
     db.upsert_product("old1", {"spu_id": 1, "brand": "Nike", "title": "旧商品"})
@@ -1039,9 +1039,9 @@ def test_clear_pricing_data_and_keep_current_task(tmp_path, monkeypatch):
 
 def test_clear_sourcing_data_and_keep_current_task(tmp_path, monkeypatch):
     """开始新扫描清空旧找货数据；keep_task_id 保留当前任务。"""
-    from backend import db
+    from backend import db, paths
 
-    monkeypatch.setattr(db, "db_file", lambda: tmp_path / "t.db")
+    monkeypatch.setattr(paths, "db_file", lambda: tmp_path / "t.db")
     db.init_db()
     db.create_sourcing_task("old1", "overseas", "旧关键词")
     db.upsert_sourcing_item("old1", {"spu_id": 1, "sku_id": 11})
@@ -1396,3 +1396,223 @@ def test_sourcing_items_reclassifies_legacy_loose_24h_rows(monkeypatch):
     assert rows[0]["bargain_estimate"] == "支付保证金后预计24小时匹配成功"  # 文案原样保留
     assert rows[1]["is_24h_match"] is True
     assert "24h内匹配成功" in rows[1]["signals"]
+
+
+def test_normalize_sourcing_rules_and_score_weights():
+    from backend import db, sourcing
+
+    rules = sourcing.normalize_sourcing_rules({
+        "break_stock_max": "3", "break_sold_hours_max": -5,
+        "lightning_gap_pct_min": 200, "lightning_deal_days": 2.9,
+        "size_dip_pct_min": "bad",
+    })
+    assert rules["break_stock_max"] == 3
+    assert rules["break_sold_hours_max"] == 0.0
+    assert rules["lightning_gap_pct_min"] == 95.0  # 百分比封顶95
+    assert rules["lightning_deal_days"] == 2
+    assert rules["size_dip_pct_min"] == sourcing.DEFAULT_SOURCING_RULES["size_dip_pct_min"]
+    assert sourcing.normalize_sourcing_rules(None) == sourcing.DEFAULT_SOURCING_RULES
+
+    w = db._normalize_score_weights({"spread": 60, "sales": 20, "stock": 10, "safety": 10})
+    assert w == {"spread": 60.0, "sales": 20.0, "stock": 10.0, "safety": 10.0}
+    # 全 0 权重回退默认，避免除零
+    assert db._normalize_score_weights({"spread": 0, "sales": 0, "stock": 0, "safety": 0}) == db.DEFAULT_SOURCING_SCORE_WEIGHTS
+
+
+def test_settings_persist_sourcing_rules_and_weights(tmp_path, monkeypatch):
+    from backend import db, paths
+
+    monkeypatch.setattr(paths, "db_file", lambda: tmp_path / "t.db")
+    cfg = db.get_settings()
+    assert cfg["sourcing_rules"]["break_stock_max"] == 1
+    assert cfg["sourcing_score_weights"]["spread"] == 40.0
+    saved = db.save_settings({
+        "sourcing_rules": {"break_stock_max": 2, "lightning_gap_pct_min": 35},
+        "sourcing_score_weights": {"spread": 50, "sales": 20, "stock": 20, "safety": 10},
+    })
+    assert saved["sourcing_rules"]["break_stock_max"] == 2
+    assert saved["sourcing_rules"]["lightning_gap_pct_min"] == 35.0
+    assert saved["sourcing_score_weights"]["spread"] == 50.0
+    again = db.get_settings()
+    assert again["sourcing_rules"]["break_stock_max"] == 2
+    assert again["sourcing_score_weights"]["sales"] == 20.0
+
+
+def test_size_sort_key_and_split_color_size():
+    from backend.sourcing import size_sort_key, split_color_size
+
+    sizes = ["43", "42 1/3", "42", "44.5", "40"]
+    assert sorted(sizes, key=size_sort_key) == ["40", "42", "42 1/3", "43", "44.5"]
+    letters = ["XL", "S", "L", "M", "XXL", "XS"]
+    assert sorted(letters, key=size_sort_key) == ["XS", "S", "M", "L", "XL", "XXL"]
+    assert split_color_size("蓝色 / XL") == ("蓝色", "XL")
+    assert split_color_size("白棕色 42.5") == ("白棕色", "42.5")
+
+
+def test_summarize_sold_history_min_and_recent_counts():
+    from backend.sourcing import summarize_sold_history
+
+    h = summarize_sold_history({"list": [
+        {"price": 50000, "formatTime": "1小时前"},
+        {"price": 42000, "formatTime": "3天前"},
+        {"price": 46000, "formatTime": "10天前"},
+        {"price": 48000, "formatTime": "40天前"},
+    ]})
+    # 安全边际基准 = 近100件成交里的最低成交价（用户确认）
+    assert h["sold_min"] == 420.0
+    assert h["latest_sold_hours"] == 1.0
+    assert h["sold_7d_count"] == 2
+    assert h["sold_30d_count"] == 3
+    assert h["sold_100_hours"] == 40 * 24
+
+
+def test_apply_history_safety_margin_uses_sold_min():
+    from backend.sourcing import apply_history_to_row
+
+    row = {"mode": "overseas", "overseas_price": 400.0, "signals": []}
+    apply_history_to_row(row, {"sold_min": 420.0, "low_30d": None, "low_180d": None})
+    assert row["safety_margin"] == 20.0
+    assert row["sold_min"] == 420.0
+    row2 = {"mode": "overseas", "signals": []}
+    apply_history_to_row(row2, {"sold_min": None})
+    assert row2["safety_margin"] is None
+
+
+def _car_test_mocks(monkeypatch, *, deal_list, channels, sku_table=None):
+    from backend import dewu_bridge, sourcing
+    from dewu572 import api
+
+    sourcing._history_cache.clear()
+    monkeypatch.setattr(dewu_bridge, "get_session", lambda: object())
+    monkeypatch.setattr(dewu_bridge, "_extract_channels", lambda sess, spu_id, gap: {
+        "article_number": "CAR-1",
+        "sku_table": sku_table or [
+            {"sku_id": 31, "size": "42", "normal_price": 400.0, "normal_income": 370.0,
+             "lightning_price": 420.0, "lightning_income": 390.0},
+            {"sku_id": 32, "size": "43", "normal_price": 550.0, "normal_income": 510.0},
+            {"sku_id": 33, "size": "44", "normal_price": 560.0, "normal_income": 520.0},
+        ],
+    })
+    monkeypatch.setattr(api, "detail_v5", lambda sess, spu_id: {"body": {"code": 200, "data": {"detail": {"articleNumber": "CAR-1"}}}})
+    monkeypatch.setattr(api, "sku_selector", lambda sess, spu_id, scene="BUY": {
+        "body": {"code": 200, "data": {"skuList": [
+            {"skuId": 31, "skuProp": "42"}, {"skuId": 32, "skuProp": "43"}, {"skuId": 33, "skuProp": "44"},
+        ]}}
+    })
+    monkeypatch.setattr(api, "last_sold_list", lambda sess, spu_id, limit=100, history_day=180, sku_id=0, **kw: {
+        "body": {"code": 200, "data": {"list": deal_list}}
+    })
+    monkeypatch.setattr(api, "buy_layer_multi", lambda sess, sid, spu_id, num=10: {
+        "body": {"code": 200, "data": {"tradeChannelInfoList": channels}}
+    })
+    monkeypatch.setattr(api, "query_sku_price_list", lambda sess, spu_id, sid: {
+        "body": {"code": 200, "data": {"skuPriceList": [{"skuId": sid, "suggestPriceGuideInfoDTO": {"suggestPrice": 38000}}]}}
+    })
+
+
+def test_analyze_spu_sourcing_car_types_break_and_size_dip(monkeypatch):
+    """车1断层车（闪电库存1件+成交快）与车3码数断层车（42码比邻码低≥20%且库存≤4）。"""
+    from backend import sourcing
+
+    _car_test_mocks(
+        monkeypatch,
+        deal_list=[{"price": 50000, "formatTime": "2天前", "orderSubTypeName": "普通发货"}],
+        channels=[
+            {"tradeType": 2, "tradeDesc": "闪电直发", "details": [{"price": 43000}]},  # 只有1件→库存1
+            {"tradeType": 0, "tradeDesc": "普通发货", "details": [{"price": 41000}] * 10},
+        ],
+    )
+    rows = sourcing.analyze_spu_sourcing(777, {"title": "Car"}, mode="overseas", max_skus=3)
+    r42 = next(r for r in rows if r["sku_id"] == 31)
+    # 闪电库存1件 ≤ break_stock_max=1，近100件耗时48h ≤ 720h → 断层车
+    assert "断层车" in r42["car_types"]
+    assert r42["lightning_stock"] == 1
+    assert r42["normal_stock"] is None  # 10件齐全 → 不限库存
+    # 42码400 vs 邻码(43=550)均价550 → 凹陷27.27% ≥ 20%，库存1 ≤ 4 → 码数断层车
+    assert r42["neighbor_avg"] == 550.0
+    assert r42["size_dip_pct"] >= 20
+    assert "码数断层车" in r42["car_types"]
+    # 43码550 处于42(400)与44(560)之间偏高端 → 无凹陷
+    r43 = next(r for r in rows if r["sku_id"] == 32)
+    assert r43["size_dip_gap"] is None
+    # 10件逐件报价与规格矩阵
+    assert r42["normal_buy_ranks"] == [410.0] * 10
+    assert r42["lightning_buy_ranks"] == [430.0]
+    assert "42" in [c["size"] for c in r42["spec_matrix"][""]]
+    # overseas 模式参考买价 = 买家最低 dom_buy_1st 410（无海外渠道）→ 500−410=90
+    assert r42["sold_min"] == 500.0
+    assert r42["safety_margin"] == 90.0
+
+
+def test_analyze_spu_sourcing_car2_lightning_gap_high_side_deal(monkeypatch):
+    """车2闪普价差车：买家价差≥20% 且高价侧(闪电)近7天有成交。"""
+    from backend import sourcing
+
+    _car_test_mocks(
+        monkeypatch,
+        deal_list=[{"price": 62000, "formatTime": "1天前", "orderSubTypeName": "闪电直发"}],
+        channels=[
+            {"tradeType": 2, "tradeDesc": "闪电直发", "details": [{"price": 65000}] * 10},
+            {"tradeType": 0, "tradeDesc": "普通发货", "details": [{"price": 50000}] * 10},
+        ],
+    )
+    rows = sourcing.analyze_spu_sourcing(778, {"title": "Car2"}, max_skus=1)
+    r = rows[0]
+    assert r["lightning_normal_gap"] == 150.0  # 买家价 650−500
+    assert r["lightning_normal_gap_pct"] == 30.0
+    assert "闪普价差车" in r["car_types"]
+
+
+def test_analyze_spu_sourcing_car2_requires_high_side_deal(monkeypatch):
+    """高价侧近N天无成交（只有普通侧成交）→ 不算闪普价差车。"""
+    from backend import sourcing
+
+    _car_test_mocks(
+        monkeypatch,
+        deal_list=[{"price": 50000, "formatTime": "1天前", "orderSubTypeName": "普通发货"}],
+        channels=[
+            {"tradeType": 2, "tradeDesc": "闪电直发", "details": [{"price": 65000}] * 10},
+            {"tradeType": 0, "tradeDesc": "普通发货", "details": [{"price": 50000}] * 10},
+        ],
+    )
+    rows = sourcing.analyze_spu_sourcing(779, {"title": "Car2b"}, max_skus=1)
+    assert rows[0]["lightning_normal_gap_pct"] == 30.0
+    assert "闪普价差车" not in rows[0]["car_types"]
+
+
+def test_fetch_bargain_records_parses_deals_and_queue(monkeypatch):
+    from backend import dewu_bridge, sourcing
+    from dewu572 import api
+
+    monkeypatch.setattr(dewu_bridge, "get_session", lambda: object())
+    monkeypatch.setattr(api, "query_sku_record", lambda sess, sku_id, spu_id=None: {
+        "body": {"code": 200, "data": {
+            "wantBuyRangeTipsText": "还价排队说明",
+            "dealBuyRangeList": [
+                {"wantBuyPrice": 35000, "dealBuyTimeDesc": "22天前", "createTime": "2026-11-01",
+                 "orderCreateTime": "2026-11-02", "matchCostTimeLabel": "耗时2小时"},
+                {"wantBuyPrice": 36000, "dealBuyTimeDesc": "3小时前"},
+            ],
+            "wantBuyRangeList": [
+                {"wantBuyPrice": 34000, "wantBuyNum": 3, "label": "第1名"},
+            ],
+        }}
+    })
+    out = sourcing.fetch_bargain_records(123, 456)
+    assert out["spu_id"] == 123 and out["sku_id"] == 456
+    assert out["tips"] == "还价排队说明"
+    assert out["deals"][0]["price"] == 350.0
+    assert out["deals"][0]["deal_hours_ago"] == 22 * 24
+    assert out["deals"][0]["match_cost_label"] == "耗时2小时"
+    assert out["deals"][1]["deal_hours_ago"] == 3.0
+    assert out["queue"][0]["price"] == 340.0 and out["queue"][0]["num"] == 3
+
+
+def test_sourcing_items_exposes_created_at(tmp_path, monkeypatch):
+    from backend import db, paths
+
+    monkeypatch.setattr(paths, "db_file", lambda: tmp_path / "t2.db")
+    db.init_db()
+    db.upsert_sourcing_item("src_x", {"spu_id": 1, "sku_id": 11, "title": "T"})
+    rows = db.query_sourcing_items()
+    assert rows[0]["created_at"] > 0

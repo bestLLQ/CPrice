@@ -6,7 +6,7 @@ import sqlite3
 import time
 from typing import Any
 
-from .paths import db_file
+from . import paths
 
 DEFAULT_CUSTOM_KEYWORDS = [
     "定制", "客制", "私人订制", "DIY", "diy", "手绘", "改色", "刻字", "专属定制", "来图定制",
@@ -36,8 +36,36 @@ def _normalize_deepseek(raw: Any) -> dict[str, Any]:
     return out
 
 
+DEFAULT_SOURCING_SCORE_WEIGHTS = {
+    # 综合评分权重（PRD：价差40 / 销量30 / 库存20 / 安全边际10，可调）
+    "spread": 40.0,
+    "sales": 30.0,
+    "stock": 20.0,
+    "safety": 10.0,
+}
+
+
+def _normalize_score_weights(raw: Any) -> dict[str, float]:
+    out = dict(DEFAULT_SOURCING_SCORE_WEIGHTS)
+    if isinstance(raw, dict):
+        for key in out:
+            try:
+                out[key] = max(0.0, min(100.0, float(raw.get(key, out[key]))))
+            except (TypeError, ValueError):
+                pass
+    total = sum(out.values())
+    if total <= 0:
+        return dict(DEFAULT_SOURCING_SCORE_WEIGHTS)
+    return out
+
+
+def _normalize_sourcing_rules(raw: Any) -> dict[str, Any]:
+    from .sourcing import normalize_sourcing_rules
+    return normalize_sourcing_rules(raw)
+
+
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_file()), check_same_thread=False)
+    conn = sqlite3.connect(str(paths.db_file()), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -143,6 +171,8 @@ def get_settings() -> dict[str, Any]:
         if row:
             cfg = json.loads(row["value_json"])
             cfg["deepseek"] = _normalize_deepseek(cfg.get("deepseek"))
+            cfg["sourcing_rules"] = _normalize_sourcing_rules(cfg.get("sourcing_rules"))
+            cfg["sourcing_score_weights"] = _normalize_score_weights(cfg.get("sourcing_score_weights"))
             return cfg
     return {
         "custom_keywords": list(DEFAULT_CUSTOM_KEYWORDS),
@@ -150,6 +180,8 @@ def get_settings() -> dict[str, Any]:
         "max_pages_per_query": 2,
         "max_products_per_query": 40,
         "deepseek": dict(DEFAULT_DEEPSEEK),
+        "sourcing_rules": _normalize_sourcing_rules(None),
+        "sourcing_score_weights": dict(DEFAULT_SOURCING_SCORE_WEIGHTS),
     }
 
 
@@ -164,6 +196,10 @@ def save_settings(data: dict[str, Any]) -> dict[str, Any]:
     })
     if "deepseek" in data:
         cur["deepseek"] = _normalize_deepseek(data.get("deepseek"))
+    if "sourcing_rules" in data:
+        cur["sourcing_rules"] = _normalize_sourcing_rules(data.get("sourcing_rules"))
+    if "sourcing_score_weights" in data:
+        cur["sourcing_score_weights"] = _normalize_score_weights(data.get("sourcing_score_weights"))
     with _connect() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value_json) VALUES ('config', ?)",
@@ -381,7 +417,7 @@ def clear_sourcing_data(keep_task_id: str | None = None) -> dict[str, int]:
 def query_sourcing_items(task_id: str | None = None, spu_id: int | None = None) -> list[dict[str, Any]]:
     init_db()
     with _connect() as conn:
-        sql = "SELECT task_id, payload_json FROM sourcing_items"
+        sql = "SELECT task_id, payload_json, created_at FROM sourcing_items"
         where, params = [], []
         if task_id:
             where.append("task_id = ?")
@@ -397,5 +433,6 @@ def query_sourcing_items(task_id: str | None = None, spu_id: int | None = None) 
     for r in rows:
         item = json.loads(r["payload_json"])
         item["task_id"] = r["task_id"]
+        item.setdefault("created_at", r["created_at"])
         out.append(item)
     return out
