@@ -60,6 +60,26 @@ def _load_or_init_identity() -> tuple[dict[str, Any], dict[str, Any]]:
     elif state.get("sk") != prof.get("sk"):
         state["sk"] = prof["sk"]
         login572.save_state(str(sf), state)
+    # 旧副本仓库可能写入 42 位 skc / 现场生成的 shumeiid。5.72 服务端对
+    # skc 只做格式校验（必须 21 位），42 位会让所有业务请求 403 而登录正常。
+    # 这里在保留设备身份（uuid/OAID/SK/登录态不动）的前提下修正会话级格式。
+    changed = False
+    skc = str(state.get("skc") or "").strip()
+    if len(skc) != 21:
+        import logging
+
+        from dewu572.device import new_skc
+
+        state["skc"] = new_skc(21)
+        changed = True
+    prof_sm = str(prof.get("shumeiid") or "").strip()
+    if prof_sm and str(state.get("shumeiid") or "") != prof_sm:
+        state["shumeiid"] = prof_sm
+        changed = True
+    if changed:
+        login572.save_state(str(sf), state)
+        logging.getLogger("cprice.auth").info(
+            "已修正会话签名头格式（skc=21位 / shumeiid 对齐设备画像），设备身份保持不变")
     return state, prof
 
 

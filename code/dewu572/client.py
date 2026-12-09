@@ -37,6 +37,13 @@ def _timing_enabled() -> bool:
     return os.environ.get("CPRICE_DEBUG_TIMING") == "1"
 
 
+def _atomic_write_json(path: str, obj: dict) -> None:
+    tmp = str(path) + f".{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
 def load_headers(path: str) -> dict:
     raw = open(path, "rb").read().decode("latin1")
     head = raw.split("\r\n\r\n")[0]
@@ -253,11 +260,32 @@ class Session:
         login_token = st.get("login_token") or ""
         adi_pool = st.get("adi_pool") or [st.get("adi", "")]
         # 会话里保存的 skc 必须原样复用（5.72 实测为 21 位，会话内固定）。
-        # 只有缺失时才补 21 位；不能每次启动随机改 skc，否则同账号会被
-        # 服务端识别为“设备环境变化”并返回 403。
+        # 只有缺失或长度不是 21 位时才重铸：早期版本/旧副本曾写入 42 位 skc，
+        # 服务端只做格式校验，42 位会被直接拒成 HTTP 403「请求已拒绝」
+        # （登录接口不校验 skc，所以表现为“登录成功但业务全 403”）。
+        # 21 位合法值绝不能每次启动随机改，否则同账号会被识别为设备环境变化。
         skc = str(st.get("skc") or st.get("skc_signed") or "").strip()
-        if not skc:
+        if len(skc) != 21:
+            if skc:
+                logger.warning(
+                    "session skc 长度 %d != 21（旧格式），重铸为 21 位并回写会话",
+                    len(skc))
             skc = new_skc(21)
+            st["skc"] = skc
+            try:
+                _atomic_write_json(session_path, st)
+            except OSError:
+                logger.warning("回写 session skc 失败（不影响本次请求）", exc_info=True)
+        # shumeiid 以设备画像为准（安装级固定指纹）；会话里若被旧副本
+        # 现场生成过不同时间戳，这里对齐回画像，避免同设备两套指纹。
+        prof_sm = str(prof.get("shumeiid") or "").strip()
+        sess_sm = str(st.get("shumeiid") or "").strip()
+        if prof_sm and sess_sm != prof_sm:
+            st["shumeiid"] = prof_sm
+            try:
+                _atomic_write_json(session_path, st)
+            except OSError:
+                pass
         headers = {
             "ltk": new_ltk(st.get("ltk_suffix") or ""),
             "app_build": "5.72.0.10",
@@ -272,7 +300,7 @@ class Session:
             "duloginToken": login_token,
             "dudeviceTrait": model,
             "dudeviceBrand": brand,
-            "shumeiid": st.get("shumeiid", ""),
+            "shumeiid": str(prof.get("shumeiid") or st.get("shumeiid") or ""),
             "User-Agent": "duapp/5.72.0(android;%s)" % android,
             "X-Auth-Token": token,
             "isRoot": "0", "emu": "0", "isProxy": "0",

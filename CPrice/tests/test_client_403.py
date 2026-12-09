@@ -151,6 +151,43 @@ def test_from_device_reuses_skc_and_sends_cookie(monkeypatch, tmp_path):
     assert len(s.headers["ltk"]) == 41
 
 
+def test_from_device_recasts_legacy_42char_skc(tmp_path):
+    """旧副本写入的 42 位 skc 会被服务端格式校验拒成 403，必须重铸为 21 位并回写。"""
+    from dewu572 import client
+
+    token = _jwt()
+    session = {
+        "uuid": "a" * 32, "oaid": "b" * 16, "sk": "s" * 92,
+        "skc": "c" * 42, "adi_pool": ["Z" * 43 + "="],
+        "ltk_suffix": "abc123",
+        "shumeiid": "20260101000001" + "d" * 48,
+        "x_auth_token": token, "login_token": "login-token",
+    }
+    from backend import identity
+
+    sf = tmp_path / "session.json"
+    pf = tmp_path / "device_profile.json"
+    profile = identity.new_profile()
+    profile["sk"] = "s" * 92
+    profile["sk_source"] = "mint"
+    profile["sk_issued_at"] = 1
+    profile["shumeiid"] = "20260101000000" + "d" * 48
+    sf.write_text(json.dumps(session), encoding="utf-8")
+    pf.write_text(json.dumps(profile), encoding="utf-8")
+
+    s = client.Session.from_device(str(sf), str(pf))
+    assert len(s.headers["skc"]) == 21
+    assert s.headers["skc"] != "c" * 42
+    # shumeiid 对齐设备画像（安装级固定指纹）
+    assert s.headers["shumeiid"] == profile["shumeiid"]
+    # 回写会话：下次启动直接复用合法 21 位，不再重铸
+    saved = json.loads(sf.read_text(encoding="utf-8"))
+    assert saved["skc"] == s.headers["skc"]
+    assert saved["shumeiid"] == profile["shumeiid"]
+    s2 = client.Session.from_device(str(sf), str(pf))
+    assert s2.headers["skc"] == s.headers["skc"]
+
+
 def test_plaintext_403_keeps_server_message(monkeypatch):
     """403 错误页是明文，解密失败时也必须保留服务端 msg。"""
     from dewu572 import client
