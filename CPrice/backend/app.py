@@ -95,6 +95,7 @@ class SourcingStartReq(BaseModel):
     min_price: float | None = None
     max_price: float | None = None
     request_gap_seconds: float | None = None  # 用户在扫描页自定的请求间隔；缺省用全局设置
+    clear_history: bool = False  # False=永久保留历史数据并累加；True=清空全部历史数据后重新扫描
 
 
 @app.on_event("startup")
@@ -747,11 +748,12 @@ def api_sourcing_start(req: SourcingStartReq):
     # 用户自定间隔：写入全局设置，扫描 worker / PACER / 弹窗刷新统一生效。
     if req.request_gap_seconds is not None:
         db.save_settings({"request_gap_seconds": req.request_gap_seconds})
-    # 每次开始新扫描先清空之前的找货数据，列表只保留本次任务的结果。
-    cleared = db.clear_sourcing_data()
-    if cleared["deleted_items"] or cleared["deleted_tasks"]:
-        logger.info("找货: 开始新扫描，已清空旧数据 %s 条明细 / %s 个任务",
-                    cleared["deleted_items"], cleared["deleted_tasks"])
+    # 仅在点击「刷新数据」(clear_history=True) 时清空历史数据；普通扫描永久保留并累加。
+    if req.clear_history:
+        cleared = db.clear_sourcing_data()
+        if cleared["deleted_items"] or cleared["deleted_tasks"]:
+            logger.info("找货: 刷新数据，已清空旧数据 %s 条明细 / %s 个任务",
+                        cleared["deleted_items"], cleared["deleted_tasks"])
     task_id = "src_" + uuid.uuid4().hex[:10]
     task = db.create_sourcing_task(task_id, req.mode, kw, total_spus=req.max_spus)
     with _LOCK:

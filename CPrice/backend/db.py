@@ -334,13 +334,21 @@ def get_sourcing_task(task_id: str) -> dict[str, Any] | None:
 
 def upsert_sourcing_item(task_id: str, item: dict[str, Any]) -> None:
     now = int(time.time() * 1000)
+    spu_id = int(item["spu_id"])
+    sku_id = int(item["sku_id"])
     with _connect() as conn:
+        # 永久保存累加模式下，同 (spu_id, sku_id) 重新扫描时覆盖旧记录避免列表重复。
+        conn.execute(
+            "DELETE FROM sourcing_items WHERE spu_id = ? AND sku_id = ? AND task_id != ?",
+            (spu_id, sku_id, task_id),
+        )
         conn.execute(
             """INSERT INTO sourcing_items (task_id, spu_id, sku_id, payload_json, created_at)
                VALUES (?, ?, ?, ?, ?)
                ON CONFLICT(task_id, spu_id, sku_id) DO UPDATE SET
-                   payload_json=excluded.payload_json""",
-            (task_id, int(item["spu_id"]), int(item["sku_id"]), json.dumps(item, ensure_ascii=False), now),
+                   payload_json=excluded.payload_json,
+                   created_at=excluded.created_at""",
+            (task_id, spu_id, sku_id, json.dumps(item, ensure_ascii=False), now),
         )
 
 
@@ -393,7 +401,7 @@ def query_sourcing_items(task_id: str | None = None, spu_id: int | None = None) 
             params.append(int(spu_id))
         if where:
             sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY id DESC LIMIT 1000"
+        sql += " ORDER BY id DESC LIMIT 5000"
         rows = conn.execute(sql, params).fetchall()
     out = []
     for r in rows:

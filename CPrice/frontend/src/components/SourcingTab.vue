@@ -119,11 +119,11 @@
         <div class="row">
           <button
             class="btn primary"
-            :disabled="refreshingHistory || !rawItems.length"
-            :title="`一键获取当前列表全部 ${uniqueSpus} 个 SPU 的近100件销量与历史价格`"
-            @click="refreshHistory()"
+            :disabled="isRunning || !keyword.trim()"
+            title="清空全部历史数据，并用当前关键词重新开始扫描"
+            @click="refreshScan"
           >
-            {{ refreshingHistory ? '获取销量/历史价中...' : `获取全部销量/历史价（${uniqueSpus} 个SPU）` }}
+            {{ isRunning ? '扫描分析中...' : '刷新数据' }}
           </button>
           <a class="btn" :href="exportUrl" target="_blank">导出找货 Excel</a>
         </div>
@@ -538,7 +538,7 @@ const progressPct = computed(() => {
   if (!task.value || !task.value.total_spus) return 0
   return Math.min(100, Math.round((task.value.done_spus / task.value.total_spus) * 100))
 })
-const exportUrl = computed(() => (task.value?.id ? `/api/sourcing/export?task_id=${task.value.id}` : '/api/sourcing/export'))
+const exportUrl = computed(() => '/api/sourcing/export')
 const uniqueSpus = computed(() => new Set(rawItems.value.map((r) => r.spu_id).filter(Boolean)).size)
 const trendMin = computed(() => (soldModal.value.trend.length ? Math.min(...soldModal.value.trend.map((p) => p.price)) : null))
 const trendMax = computed(() => (soldModal.value.trend.length ? Math.max(...soldModal.value.trend.map((p) => p.price)) : null))
@@ -680,28 +680,45 @@ async function api(url, opts = {}) {
   return res.json()
 }
 
-async function startScan() {
+async function startScan(clearHistory = false) {
+  const shouldClear = clearHistory === true
+  const kw = keyword.value.trim()
+  if (!kw) {
+    alert('请先输入搜索关键词或货号')
+    return
+  }
   const data = await api('/api/sourcing/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       mode: mode.value,
-      keyword: keyword.value.trim(),
+      keyword: kw,
       max_spus: maxSpus.value,
       max_skus_per_spu: maxSkus.value,
       min_price: minPrice.value === '' ? null : minPrice.value,
       max_price: maxPrice.value === '' ? null : maxPrice.value,
       request_gap_seconds: Number(reqGap.value) > 0 ? Number(reqGap.value) : null,
+      clear_history: shouldClear,
     }),
   })
   if (data.ok) {
-    // 新扫描会清空旧数据：本地列表/任务同步重置，只显示本次结果。
-    rawItems.value = []
+    // 普通扫描永久保留历史数据；仅点击「刷新数据」时清空旧数据重新扫描。
+    if (shouldClear) rawItems.value = []
     task.value = data.task
     startPolling()
   } else {
     alert(data.msg || '启动找货失败')
   }
+}
+
+async function refreshScan() {
+  if (isRunning.value) return
+  if (!keyword.value.trim()) {
+    alert('请先输入搜索关键词或货号')
+    return
+  }
+  if (rawItems.value.length && !confirm('确定清空全部历史数据并用当前关键词重新扫描吗？')) return
+  await startScan(true)
 }
 
 async function clearData() {
@@ -759,7 +776,6 @@ async function refreshHistory(spuId = null) {
   refreshingHistory.value = true
   try {
     const params = new URLSearchParams()
-    if (task.value?.id) params.set('task_id', task.value.id)
     if (spuId) params.set('spu_id', spuId)
     const q = params.toString() ? `?${params}` : ''
     const res = await api(`/api/sourcing/items/refresh-history${q}`, { method: 'POST' })
@@ -837,8 +853,7 @@ function onEsc(e) {
 }
 
 async function loadItems() {
-  const q = task.value?.id ? `?task_id=${task.value.id}` : ''
-  const res = await api(`/api/sourcing/items${q}`)
+  const res = await api('/api/sourcing/items')
   if (res.ok) rawItems.value = res.items || []
 }
 

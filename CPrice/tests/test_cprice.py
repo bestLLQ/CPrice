@@ -1620,3 +1620,35 @@ def test_sourcing_items_exposes_created_at(tmp_path, monkeypatch):
     db.upsert_sourcing_item("src_x", {"spu_id": 1, "sku_id": 11, "title": "T"})
     rows = db.query_sourcing_items()
     assert rows[0]["created_at"] > 0
+
+
+def test_sourcing_start_preserves_history_unless_clear_history(tmp_path, monkeypatch):
+    """普通扫描永久保留历史数据并按 (spu_id, sku_id) 去重累加；仅 clear_history=True 时清空旧数据。"""
+    from backend import app as app_module, db, paths
+
+    monkeypatch.setattr(paths, "db_file", lambda: tmp_path / "t3.db")
+    monkeypatch.setattr(app_module.dewu_bridge, "auth_status", lambda: {"logged_in": True})
+    monkeypatch.setattr(app_module.threading, "Thread", lambda **kw: type("T", (), {"start": lambda self: None})())
+
+    db.init_db()
+    db.create_sourcing_task("old1", "overseas", "旧词")
+    db.upsert_sourcing_item("old1", {"spu_id": 1, "sku_id": 11, "title": "旧款"})
+
+    # 1) 默认 clear_history=False：不清空历史数据
+    out1 = app_module.api_sourcing_start(app_module.SourcingStartReq(keyword="新词"))
+    assert out1["ok"] is True
+    assert len(db.query_sourcing_items()) == 1
+
+    # 2) 不同 task 写入不同 SKU 累加；写入同 (spu_id, sku_id) 覆盖不重复
+    db.upsert_sourcing_item("new2", {"spu_id": 2, "sku_id": 22, "title": "新款"})
+    db.upsert_sourcing_item("new2", {"spu_id": 1, "sku_id": 11, "title": "旧款已更新"})
+    items = db.query_sourcing_items()
+    assert len(items) == 2
+    by_key = {(x["spu_id"], x["sku_id"]): x["title"] for x in items}
+    assert by_key[(1, 11)] == "旧款已更新"
+    assert by_key[(2, 22)] == "新款"
+
+    # 3) clear_history=True（刷新数据）：清空全部历史数据后再建新任务
+    out2 = app_module.api_sourcing_start(app_module.SourcingStartReq(keyword="刷新词", clear_history=True))
+    assert out2["ok"] is True
+    assert db.query_sourcing_items() == []
