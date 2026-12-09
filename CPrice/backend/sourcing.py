@@ -183,15 +183,22 @@ def summarize_sold_history(sold_data: dict[str, Any] | None) -> dict[str, Any]:
         or []
     )
     pt_list = [row for row in pt_list if isinstance(row, dict)][-180:]
+    trend_7d_prices: list[float] = []
     trend_30d_prices: list[float] = []
+    trend_90d_prices: list[float] = []
     trend_180d_prices: list[float] = []
+    n_pts = len(pt_list)
     for idx, row in enumerate(pt_list):
         p = dewu_bridge._fen_to_yuan(row.get("avgPrice") or row.get("price"))
         if p is None:
             continue
         trend_180d_prices.append(p)
-        if idx >= max(0, len(pt_list) - 30):
+        if idx >= max(0, n_pts - 90):
+            trend_90d_prices.append(p)
+        if idx >= max(0, n_pts - 30):
             trend_30d_prices.append(p)
+        if idx >= max(0, n_pts - 7):
+            trend_7d_prices.append(p)
 
     # 最近一次成交距今 / 近N天成交件数：以每条记录自己的距今小时数统计，
     # 不依赖列表排序方向（min=最新，max=第100件耗时）。
@@ -219,7 +226,9 @@ def summarize_sold_history(sold_data: dict[str, Any] | None) -> dict[str, Any]:
         "hist_max": max(hist_base) if hist_base else None,
         "hist_min": min(hist_base) if hist_base else None,
         "hist_avg": round(sum(hist_base) / len(hist_base), 2) if hist_base else None,
+        "low_7d": min(trend_7d_prices) if trend_7d_prices else (min(hist_base) if hist_base else None),
         "low_30d": min(trend_30d_prices) if trend_30d_prices else (min(hist_base) if hist_base else None),
+        "low_90d": min(trend_90d_prices) if trend_90d_prices else (min(hist_base) if hist_base else None),
         "low_180d": min(trend_180d_prices) if trend_180d_prices else (min(hist_base) if hist_base else None),
     }
 
@@ -343,7 +352,7 @@ def apply_history_to_row(row: dict[str, Any], hist: dict[str, Any]) -> None:
     """Merge sold/history metrics into an existing sourcing row and refresh low-price tags."""
     for key in ("sold_count", "sold_100_text", "sold_100_hours",
                 "sold_min", "latest_sold_hours", "sold_7d_count", "sold_30d_count",
-                "hist_max", "hist_min", "hist_avg", "low_30d", "low_180d"):
+                "hist_max", "hist_min", "hist_avg", "low_7d", "low_30d", "low_90d", "low_180d"):
         row[key] = hist.get(key)
 
     ref_buy = _ref_buy_price(row)
@@ -351,16 +360,25 @@ def apply_history_to_row(row: dict[str, Any], hist: dict[str, Any]) -> None:
     sold_min = hist.get("sold_min")
     row["safety_margin"] = (round(sold_min - ref_buy, 2)
                             if sold_min is not None and ref_buy is not None else None)
+    low_7d = hist.get("low_7d")
     low_30d = hist.get("low_30d")
+    low_90d = hist.get("low_90d")
     low_180d = hist.get("low_180d")
+    row["is_7d_low"] = bool(ref_buy is not None and low_7d is not None and ref_buy <= low_7d * 1.01)
     row["is_30d_low"] = bool(ref_buy is not None and low_30d is not None and ref_buy <= low_30d * 1.01)
+    row["is_90d_low"] = bool(ref_buy is not None and low_90d is not None and ref_buy <= low_90d * 1.01)
     row["is_180d_low"] = bool(ref_buy is not None and low_180d is not None and ref_buy <= low_180d * 1.01)
 
-    tags = [t for t in (row.get("signals") or []) if t not in ("近30天最低", "近180天最低")]
+    low_tags = ("近7天最低", "近30天最低", "近90天最低", "近180天最低")
+    tags = [t for t in (row.get("signals") or []) if t not in low_tags]
     if row["is_180d_low"]:
         tags.insert(0, "近180天最低")
+    elif row["is_90d_low"]:
+        tags.insert(0, "近90天最低")
     elif row["is_30d_low"]:
         tags.insert(0, "近30天最低")
+    elif row["is_7d_low"]:
+        tags.insert(0, "近7天最低")
     row["signals"] = tags
 
 
@@ -637,33 +655,12 @@ def _extract_tier_prices(channel: dict[str, Any], md_channels: list[dict[str, An
     return sorted(prices)
 
 
-DEFAULT_SOURCING_RULES = {
-    # 车1 断层车：国内(普通或闪电)库存≤N件 且 近100件成交耗时≤X小时
-    "break_stock_max": 1,
-    "break_sold_hours_max": 720.0,   # 30天
-    # 车2 闪电普通价差车：价差≥X% 且 高价侧近N天内有成交
-    "lightning_gap_pct_min": 20.0,
-    "lightning_deal_days": 7,
-    # 车3 码数断层车：目标码≤两侧相邻码均价×(1−X%) 且 库存≤N件
-    "size_dip_pct_min": 20.0,
-    "size_dip_stock_max": 4,
-}
-
-
-def normalize_sourcing_rules(raw: Any) -> dict[str, Any]:
-    out = dict(DEFAULT_SOURCING_RULES)
-    if isinstance(raw, dict):
-        for key, default in DEFAULT_SOURCING_RULES.items():
-            try:
-                val = float(raw.get(key, default))
-            except (TypeError, ValueError):
-                continue
-            if key.endswith("_max") or key == "lightning_deal_days":
-                val = max(0.0, val)
-            else:
-                val = max(0.0, min(95.0, val))
-            out[key] = int(val) if key in ("break_stock_max", "lightning_deal_days", "size_dip_stock_max") else val
-    return out
+_CAR_BREAK_STOCK_MAX = 1
+_CAR_BREAK_SOLD_HOURS_MAX = 720.0
+_CAR_LIGHTNING_GAP_PCT_MIN = 20.0
+_CAR_LIGHTNING_DEAL_DAYS = 7
+_CAR_SIZE_DIP_PCT_MIN = 20.0
+_CAR_SIZE_DIP_STOCK_MAX = 4
 
 
 _SIZE_ORDER = {"XXXS": 0, "XXS": 1, "XS": 2, "S": 3, "M": 4, "L": 5,
@@ -706,12 +703,10 @@ def analyze_spu_sourcing(
     mode: str = "overseas",
     max_skus: int = 5,
     gap_seconds: float = 1.0,
-    rules: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Analyze a single SPU across its top SKUs for Overseas / Domestic / Bargain sourcing."""
     from dewu572 import api
 
-    rules = normalize_sourcing_rules(rules)
     sess = dewu_bridge.get_session()
     title = str(search_item.get("title") or search_item.get("spuTitle") or "")
     image_url = str(search_item.get("logoUrl") or "")
@@ -820,7 +815,9 @@ def analyze_spu_sourcing(
         hist_max = hist["hist_max"]
         hist_min = hist["hist_min"]
         hist_avg = hist["hist_avg"]
+        low_7d = hist["low_7d"]
         low_30d = hist["low_30d"]
+        low_90d = hist["low_90d"]
         low_180d = hist["low_180d"]
         srow = sku_table_map.get(sid, {})
         dom_normal_price = srow.get("normal_price")
@@ -994,21 +991,21 @@ def analyze_spu_sourcing(
         safety_margin = (round(sold_min - ref_cost, 2)
                          if sold_min is not None and ref_cost is not None else None)
 
-        # ---- 三种车型判定（PRD 模块B，阈值可配）----
+        # ---- 三种车型判定 ----
         car_types: list[str] = []
         # 车1 断层车：国内(普通/闪电任一)库存≤N 且 近100件耗时≤X小时
         stock_candidates = [x for x in (normal_stock, lightning_stock, domestic_stock) if x is not None]
         min_dom_stock = min(stock_candidates) if stock_candidates else None
-        if (min_dom_stock is not None and min_dom_stock <= rules["break_stock_max"]
-                and sold_100_hours is not None and sold_100_hours <= rules["break_sold_hours_max"]):
+        if (min_dom_stock is not None and min_dom_stock <= _CAR_BREAK_STOCK_MAX
+                and sold_100_hours is not None and sold_100_hours <= _CAR_BREAK_SOLD_HOURS_MAX):
             car_types.append("断层车")
         # 车2 闪电普通价差车：价差≥X% 且 高价侧近N天内有成交
         if (lightning_normal_gap_pct is not None
-                and lightning_normal_gap_pct >= rules["lightning_gap_pct_min"]):
+                and lightning_normal_gap_pct >= _CAR_LIGHTNING_GAP_PCT_MIN):
             higher_is_lightning = (ln_buy or 0) >= (nm_buy or 0)
             deal_rows = [r for r in (hist_by_sku.get(sid, {}).get("_raw_list") or [])]
             # 高价侧成交判定：按订单类型文案区分闪电/普通；无类型信息时用任一近期成交兜底。
-            limit_h = rules["lightning_deal_days"] * 24
+            limit_h = _CAR_LIGHTNING_DEAL_DAYS * 24
             side_kw = "闪电" if higher_is_lightning else "普通"
             side_hit = False
             any_hit = False
@@ -1026,21 +1023,27 @@ def analyze_spu_sourcing(
             if side_hit or (any_hit and not typed):
                 car_types.append("闪普价差车")
         # 车3 码数断层车：目标码≤两侧相邻码均价×(1−X%) 且 库存≤N
-        if (size_dip_pct is not None and size_dip_pct >= rules["size_dip_pct_min"]
-                and min_dom_stock is not None and min_dom_stock <= rules["size_dip_stock_max"]):
+        if (size_dip_pct is not None and size_dip_pct >= _CAR_SIZE_DIP_PCT_MIN
+                and min_dom_stock is not None and min_dom_stock <= _CAR_SIZE_DIP_STOCK_MAX):
             car_types.append("码数断层车")
 
-        # Low-price signals (近30天最低 / 近180天最低)
+        # Low-price signals (近7/30/90/180天最低)
         ref_buy = buy_cost or dom_buy_1st
+        is_7d_low = bool(ref_buy is not None and low_7d is not None and ref_buy <= low_7d * 1.01)
         is_30d_low = bool(ref_buy is not None and low_30d is not None and ref_buy <= low_30d * 1.01)
+        is_90d_low = bool(ref_buy is not None and low_90d is not None and ref_buy <= low_90d * 1.01)
         is_180d_low = bool(ref_buy is not None and low_180d is not None and ref_buy <= low_180d * 1.01)
 
         signals: list[str] = []
         signals.extend(car_types)
         if is_180d_low:
             signals.append("近180天最低")
+        elif is_90d_low:
+            signals.append("近90天最低")
         elif is_30d_low:
             signals.append("近30天最低")
+        elif is_7d_low:
+            signals.append("近7天最低")
         if bargain_info["is_24h_match"]:
             signals.append("24h内匹配成功")
         if domestic_stock is not None and domestic_stock <= 1:
@@ -1051,8 +1054,6 @@ def analyze_spu_sourcing(
             signals.append(f"海外少库存({overseas_stock}件)")
         if lightning_normal_gap and lightning_normal_gap >= 100:
             signals.append(f"闪普价差¥{lightning_normal_gap:.0f}")
-        if size_dip_gap and size_dip_gap >= 100:
-            signals.append(f"尺码凹陷-¥{size_dip_gap:.0f}")
         if next_price_jump and next_price_jump >= 50:
             signals.append(f"售完涨¥{next_price_jump:.0f}")
 
@@ -1116,7 +1117,13 @@ def analyze_spu_sourcing(
             "hist_max": hist_max,
             "hist_min": hist_min,
             "hist_avg": hist_avg,
+            "low_7d": low_7d,
+            "low_30d": low_30d,
+            "low_90d": low_90d,
+            "low_180d": low_180d,
+            "is_7d_low": is_7d_low,
             "is_30d_low": is_30d_low,
+            "is_90d_low": is_90d_low,
             "is_180d_low": is_180d_low,
             "bargain_suggest": bargain_info["suggest_price"],
             "bargain_estimate": bargain_info["estimate_text"],

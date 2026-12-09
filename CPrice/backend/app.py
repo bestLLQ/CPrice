@@ -85,8 +85,6 @@ class SettingsReq(BaseModel):
     max_pages_per_query: int | None = None
     max_products_per_query: int | None = None
     deepseek: DeepSeekSettings | None = None
-    sourcing_rules: dict[str, Any] | None = None          # 三种车型判定阈值（PRD 可调）
-    sourcing_score_weights: dict[str, Any] | None = None  # 综合评分权重 价差/销量/库存/安全边际
 
 
 class SourcingStartReq(BaseModel):
@@ -724,7 +722,6 @@ def _run_sourcing_worker(task_id: str, req: SourcingStartReq) -> None:
                 mode=req.mode,
                 max_skus=max(1, min(15, req.max_skus_per_spu)),
                 gap_seconds=gap,
-                rules=cfg.get("sourcing_rules"),
             )
             for row in rows:
                 db.upsert_sourcing_item(task_id, row)
@@ -889,8 +886,8 @@ def api_sourcing_export(task_id: str | None = None):
         "闪电购买价", "闪电价差(vs闪电到手)", "闪电利润率(%)",
         "还价价差(vs闪电到手)", "还价利润率(%)",
         "最优价差", "最优利润率(%)",
-        "闪普价差", "尺码凹陷价差", "近100件耗时(h)", "近100件文案",
-        "历史最高价", "历史均价", "近30天最低", "近180天最低",
+        "闪普价差", "近100件耗时(h)", "近100件文案",
+        "历史最高价", "历史均价", "近7天最低", "近30天最低", "近90天最低", "近180天最低",
         "还价推荐价", "预计匹配小时数", "24h匹配成功", "还价预估", "机会标签",
         "车型", "近100件最低成交价", "安全边际", "闪普价差%", "码间价差%",
         "普通库存", "闪电库存", "最近成交距今(h)", "近7天成交件数", "近30天成交件数",
@@ -908,8 +905,12 @@ def api_sourcing_export(task_id: str | None = None):
             r.get("dom_lightning_buy_price"), r.get("lightning_spread"), r.get("lightning_profit_pct"),
             r.get("bargain_spread"), r.get("bargain_profit_pct"),
             r.get("spread"), r.get("profit_pct"),
-            r.get("lightning_normal_gap"), r.get("size_dip_gap"), r.get("sold_100_hours"), r.get("sold_100_text"),
-            r.get("hist_max"), r.get("hist_avg"), "是" if r.get("is_30d_low") else "否", "是" if r.get("is_180d_low") else "否",
+            r.get("lightning_normal_gap"), r.get("sold_100_hours"), r.get("sold_100_text"),
+            r.get("hist_max"), r.get("hist_avg"),
+            "是" if r.get("is_7d_low") else "否",
+            "是" if r.get("is_30d_low") else "否",
+            "是" if r.get("is_90d_low") else "否",
+            "是" if r.get("is_180d_low") else "否",
             r.get("bargain_suggest"), r.get("match_hours"), "是" if r.get("is_24h_match") else "否", r.get("bargain_estimate"),
             " | ".join(r.get("signals") or []),
             " | ".join(r.get("car_types") or []),

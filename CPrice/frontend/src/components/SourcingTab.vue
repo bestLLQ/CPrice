@@ -1,16 +1,9 @@
 <template>
   <div>
-    <!-- 顶部三大模式 + 扫描控制 -->
+    <!-- 顶部扫描控制 -->
     <section class="card">
       <div class="row" style="justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 12px">
-        <div class="tabs" style="margin: 0; width: 420px; max-width: 100%">
-          <button class="tab-btn" :class="{ active: mode === 'overseas' }" :disabled="isRunning" @click="mode = 'overseas'">
-            1. 海外找货
-          </button>
-          <button class="tab-btn" :class="{ active: mode === 'domestic' }" :disabled="isRunning" @click="mode = 'domestic'">
-            2. 国内找货
-          </button>
-        </div>
+        <h3 style="margin: 0">全站选品找货</h3>
         <div class="row">
           <button class="btn" @click="loadItems">刷新列表</button>
           <button class="btn danger" :disabled="clearing || !rawItems.length" @click="clearData">
@@ -82,7 +75,7 @@
       </div>
 
       <!-- 海外渠道/国家筛选 -->
-      <div v-if="mode === 'overseas'" class="row-wrap" style="margin-bottom: 10px">
+      <div class="row-wrap" style="margin-bottom: 10px">
         <span style="font-size: 12px; color: #6b7280">海外渠道：</span>
         <button
           v-for="r in regionOptions"
@@ -95,118 +88,22 @@
       </div>
 
       <!-- 快捷信号按钮 -->
-      <div class="row-wrap" style="margin-bottom: 10px">
+      <div class="row-wrap" style="align-items: center">
         <span style="font-size: 12px; color: #6b7280">快捷机会：</span>
-        <button class="chip" :class="{ selected: f30dLow }" style="cursor: pointer" @click="f30dLow = !f30dLow">近30天最低价</button>
-        <button class="chip" :class="{ selected: f180dLow }" style="cursor: pointer" @click="f180dLow = !f180dLow">近180天最低价</button>
+        <select
+          v-model="fLowPriceDays"
+          style="width: auto; min-width: 132px; padding: 3px 8px; font-size: 12px"
+          :style="fLowPriceDays ? 'border-color: #2563eb; color: #1d4ed8; font-weight: 600;' : ''"
+        >
+          <option value="">历史最低价：不限</option>
+          <option value="7">近7天最低价</option>
+          <option value="30">近30天最低价</option>
+          <option value="90">近90天最低价</option>
+          <option value="180">近180天最低价</option>
+        </select>
         <button class="chip" :class="{ selected: f24hMatch }" style="cursor: pointer" @click="f24hMatch = !f24hMatch">24小时内匹配成功(还价)</button>
         <button class="chip" :class="{ selected: fLowStock }" style="cursor: pointer" @click="fLowStock = !fLowStock">当前仅剩1-2件</button>
         <button class="chip" :class="{ selected: fLightningGap }" style="cursor: pointer" @click="fLightningGap = !fLightningGap">闪普价差(≥100)</button>
-        <button class="chip" :class="{ selected: fSizeDip }" style="cursor: pointer" @click="fSizeDip = !fSizeDip">尺码凹陷断层</button>
-        <button class="chip" :class="{ selected: fSold18h }" style="cursor: pointer" @click="fSold18h = !fSold18h">100件≤18小时</button>
-      </div>
-
-      <!-- 三种车型（PRD 模块B，阈值在设置页可调） -->
-      <div class="row-wrap" style="margin-bottom: 10px">
-        <span style="font-size: 12px; color: #6b7280">车型：</span>
-        <button v-for="ct in carTypeOptions" :key="ct" class="chip" :class="{ selected: fCarTypes.includes(ct) }" style="cursor: pointer" @click="toggleArr(fCarTypes, ct)">🚗 {{ ct }}</button>
-        <button class="chip" :class="{ selected: fZeroStock }" style="cursor: pointer" @click="fZeroStock = !fZeroStock" title="普通/闪电/国内任一渠道明确库存为0">仅看库存0</button>
-      </div>
-
-      <!-- 数值阈值筛选 -->
-      <div class="row-wrap" style="gap: 10px">
-        <div style="width: 125px">
-          <label style="display: block; font-size: 11px; color: #6b7280">海外库存 ≤ (件)</label>
-          <input v-model.number="fMaxOverseasStock" type="number" min="0" placeholder="如 3" />
-        </div>
-        <div style="width: 125px">
-          <label style="display: block; font-size: 11px; color: #6b7280">国内库存 ≤ (件)</label>
-          <input v-model.number="fMaxDomStock" type="number" min="0" placeholder="如 3" />
-        </div>
-        <div style="width: 135px">
-          <label style="display: block; font-size: 11px; color: #6b7280">100件耗时 ≤ (小时)</label>
-          <input v-model.number="fMaxSoldHours" type="number" min="1" placeholder="如 18" />
-        </div>
-        <div style="width: 125px">
-          <label style="display: block; font-size: 11px; color: #6b7280" title="海外(按地区)/闪电/还价任一板块达标即通过；模式在下方切换">最小价差 ≥ {{ spreadMode === 'pct' ? '(%)' : '(元)' }}</label>
-          <input v-model.number="fMinSpread" type="number" :placeholder="spreadMode === 'pct' ? '如 10' : '如 200'" />
-        </div>
-        <div style="width: 125px">
-          <label style="display: block; font-size: 11px; color: #6b7280" title="海外(按地区)/闪电/还价任一板块利润率达标即通过">最小利润率 ≥ (%)</label>
-          <input v-model.number="fMinProfitPct" type="number" placeholder="如 10" />
-        </div>
-        <div style="width: 135px">
-          <label style="display: block; font-size: 11px; color: #6b7280">售完涨价 ≥ (元)</label>
-          <input v-model.number="fMinJump" type="number" placeholder="如 50" />
-        </div>
-        <div style="width: 125px">
-          <label style="display: block; font-size: 11px; color: #6b7280">普通库存 ≤ (件)</label>
-          <input v-model.number="fMaxNormalStock" type="number" min="0" placeholder="如 2" />
-        </div>
-        <div style="width: 125px">
-          <label style="display: block; font-size: 11px; color: #6b7280">闪电库存 ≤ (件)</label>
-          <input v-model.number="fMaxLightningStock" type="number" min="0" placeholder="如 2" />
-        </div>
-        <div style="width: 125px" title="安全边际 = 近100件最低成交价 − 当前扫货价">
-          <label style="display: block; font-size: 11px; color: #6b7280">安全边际 ≥ (元)</label>
-          <input v-model.number="fMinSafety" type="number" placeholder="如 50" />
-        </div>
-        <div style="width: 135px">
-          <label style="display: block; font-size: 11px; color: #6b7280">最近成交距今 ≤ (天)</label>
-          <input v-model.number="fMaxLatestDays" type="number" min="0" step="0.5" placeholder="如 3" />
-        </div>
-        <div style="width: 135px">
-          <label style="display: block; font-size: 11px; color: #6b7280">近7天成交 ≥ (件)</label>
-          <input v-model.number="fMinSold7d" type="number" min="0" placeholder="如 5" />
-        </div>
-        <div style="width: 135px">
-          <label style="display: block; font-size: 11px; color: #6b7280">闪普价差 ≥ (%)</label>
-          <input v-model.number="fMinLnGapPct" type="number" min="0" placeholder="如 20" />
-        </div>
-        <div style="width: 135px">
-          <label style="display: block; font-size: 11px; color: #6b7280">码间价差 ≥ (%)</label>
-          <input v-model.number="fMinSizeDipPct" type="number" min="0" placeholder="如 20" />
-        </div>
-        <div style="width: 125px">
-          <label style="display: block; font-size: 11px; color: #6b7280">扫货价 ≥ (元)</label>
-          <input v-model.number="fRowMinPrice" type="number" placeholder="如 300" />
-        </div>
-        <div style="width: 125px">
-          <label style="display: block; font-size: 11px; color: #6b7280">扫货价 ≤ (元)</label>
-          <input v-model.number="fRowMaxPrice" type="number" placeholder="如 2000" />
-        </div>
-      </div>
-
-      <!-- 排序 + 价差筛选模式 + 命名筛选模板 -->
-      <div class="row-wrap" style="gap: 10px; margin-top: 10px; align-items: center">
-        <span style="font-size: 12px; color: #6b7280">排序：</span>
-        <select v-model="sortKey" style="width: 150px">
-          <option value="none">默认（扫描顺序）</option>
-          <option value="score">综合评分</option>
-          <option value="spread">最优价差</option>
-          <option value="profit_pct">最优利润率</option>
-          <option value="safety">安全边际</option>
-          <option value="sales_speed">销量速度(100件耗时)</option>
-          <option value="ln_gap_pct">闪普价差%</option>
-          <option value="size_dip_pct">码间价差%</option>
-        </select>
-        <select v-model="sortDir" style="width: 84px">
-          <option value="desc">从高到低</option>
-          <option value="asc">从低到高</option>
-        </select>
-        <span style="font-size: 12px; color: #6b7280" title="价差筛选按元还是按利润率百分比判断">价差筛选模式：</span>
-        <select v-model="spreadMode" style="width: 100px">
-          <option value="yuan">按元</option>
-          <option value="pct">按百分比</option>
-        </select>
-        <span style="font-size: 12px; color: #6b7280; margin-left: 8px">筛选模板：</span>
-        <select v-model="selectedTemplate" style="width: 140px" @change="applyTemplate">
-          <option value="">选择模板…</option>
-          <option v-for="t in templates" :key="t.name" :value="t.name">{{ t.name }}</option>
-        </select>
-        <button class="btn mini" title="把当前全部筛选条件保存为命名模板（存本机浏览器）" @click="saveTemplate">保存模板</button>
-        <button class="btn mini danger" :disabled="!selectedTemplate" title="删除选中的模板" @click="deleteTemplate">删除</button>
-        <span v-if="scoreWeightsHint" style="font-size: 11px; color: #9ca3af" :title="scoreWeightsHint">评分权重 {{ scoreWeightsHint }}</span>
       </div>
     </section>
 
@@ -255,7 +152,7 @@
               </th>
               <th class="col-spread" title="卖出基准统一为闪电到手价，购买价与到手价的价差越高越好">价差 / 利润率（vs闪电到手）/ 售完涨</th>
               <th class="col-sales">100件销量 & 历史高低</th>
-              <th class="col-score" title="综合评分 = 价差/销量/库存/安全边际 归一化加权（权重在设置页可调）">综合评分</th>
+              <th class="col-score" title="综合评分 = 价差/销量/库存/安全边际 归一化加权">综合评分</th>
               <th class="col-actions">操作</th>
             </tr>
           </thead>
@@ -265,7 +162,7 @@
                 暂无符合当前筛选条件的商品，请输入关键词开始扫描或放宽筛选条件
               </td>
             </tr>
-            <tr v-for="r in sortedItems" :key="`${r.spu_id}-${r.sku_id}`">
+            <tr v-for="r in filteredItems" :key="`${r.spu_id}-${r.sku_id}`">
               <td class="col-img">
                 <img
                   v-if="r.image_url"
@@ -328,9 +225,6 @@
                 </div>
                 <div v-if="r.lightning_normal_gap" style="color: #0f766e">
                   闪普价差：¥{{ r.lightning_normal_gap }}<template v-if="r.lightning_normal_gap_pct !== null && r.lightning_normal_gap_pct !== undefined">（{{ r.lightning_normal_gap_pct }}%）</template>
-                </div>
-                <div v-if="r.size_dip_gap" style="color: #d97706">
-                  尺码凹陷：-¥{{ r.size_dip_gap }}<template v-if="r.size_dip_pct !== null && r.size_dip_pct !== undefined">（{{ r.size_dip_pct }}%）</template>
                 </div>
               </td>
               <td class="col-bargain" style="font-size: 12px; line-height: 1.6">
@@ -620,47 +514,16 @@ let pollTimer = null
 // Filters
 const regionOptions = ['欧洲', '香港', '韩国', '日本', '加拿大', '美国', '保税直发', '全球购']
 const fRegions = ref([])
-const f30dLow = ref(false)
-const f180dLow = ref(false)
+// 历史最低价下拉：''(不限) / '7' / '30' / '90' / '180'
+const fLowPriceDays = ref('')
 const f24hMatch = ref(false)
 // 「推荐还价 & 快速匹配」列内筛选：all / le24(24小时内匹配成功) / gt24 / unknown
 const fMatchWindow = ref('all')
 const fLowStock = ref(false)
 const fLightningGap = ref(false)
-const fSizeDip = ref(false)
-const fSold18h = ref(false)
-const fMaxOverseasStock = ref(null)
-const fMaxDomStock = ref(null)
-const fMaxSoldHours = ref(null)
-const fMinSpread = ref(null)
-const fMinProfitPct = ref(null)
-const fMinJump = ref(null)
-// PRD 新增筛选
 const carTypeOptions = ['断层车', '闪普价差车', '码数断层车']
-const fCarTypes = ref([])
-const fZeroStock = ref(false)
-const fMaxNormalStock = ref(null)
-const fMaxLightningStock = ref(null)
-const fMinSafety = ref(null)
-const fMaxLatestDays = ref(null)
-const fMinSold7d = ref(null)
-const fMinLnGapPct = ref(null)
-const fMinSizeDipPct = ref(null)
-const fRowMinPrice = ref(null)
-const fRowMaxPrice = ref(null)
-// 排序 / 价差模式 / 命名模板
-const sortKey = ref('none')
-const sortDir = ref('desc')
-const spreadMode = ref('yuan')
-const templates = ref([])
-const selectedTemplate = ref('')
-const TEMPLATE_LS_KEY = 'cprice_sourcing_templates'
-// 综合评分权重（设置页可调，默认 价差40/销量30/库存20/安全边际10）
-const scoreWeights = ref({ spread: 40, sales: 30, stock: 20, safety: 10 })
-const scoreWeightsHint = computed(() => {
-  const w = scoreWeights.value
-  return `价差${w.spread}/销量${w.sales}/库存${w.stock}/边际${w.safety}`
-})
+// 综合评分默认权重（价差40/销量30/库存20/安全边际10）
+const DEFAULT_SCORE_WEIGHTS = { spread: 40, sales: 30, stock: 20, safety: 10 }
 // 行展开（10件明细+规格矩阵）
 const expandedKey = ref('')
 const rowKey = (r) => `${r.spu_id}-${r.sku_id}`
@@ -714,13 +577,7 @@ const collectTimeText = (r) => {
   if (m < 1440) return `${Math.floor(m / 60)}小时前`
   return `${Math.floor(m / 1440)}天前`
 }
-const nonCarSignals = (r) => (r.signals || []).filter((t) => !carTypeOptions.includes(t))
-// 行内扫货参考价（与后端 _ref_buy_price 同口径）
-const rowRefPrice = (r) => {
-  if (r.mode === 'overseas') return r.overseas_price ?? r.dom_buy_1st ?? null
-  if (r.mode === 'bargain') return r.bargain_suggest ?? r.dom_buy_1st ?? null
-  return r.dom_normal_price ?? r.dom_buy_1st ?? null
-}
+const nonCarSignals = (r) => (r.signals || []).filter((t) => !carTypeOptions.includes(t) && !String(t).startsWith('尺码凹陷'))
 const rankGroups = (r) => {
   const groups = []
   if ((r.overseas_ranks || []).length) groups.push({ label: `${r.overseas_region_label || '海外'}逐件报价`, ranks: r.overseas_ranks })
@@ -738,80 +595,11 @@ function toggleArr(arr, val) {
 
 function resetFilters() {
   fRegions.value = []
-  f30dLow.value = false
-  f180dLow.value = false
+  fLowPriceDays.value = ''
   f24hMatch.value = false
   fMatchWindow.value = 'all'
   fLowStock.value = false
   fLightningGap.value = false
-  fSizeDip.value = false
-  fSold18h.value = false
-  fMaxOverseasStock.value = null
-  fMaxDomStock.value = null
-  fMaxSoldHours.value = null
-  fMinSpread.value = null
-  fMinProfitPct.value = null
-  fMinJump.value = null
-  fCarTypes.value = []
-  fZeroStock.value = false
-  fMaxNormalStock.value = null
-  fMaxLightningStock.value = null
-  fMinSafety.value = null
-  fMaxLatestDays.value = null
-  fMinSold7d.value = null
-  fMinLnGapPct.value = null
-  fMinSizeDipPct.value = null
-  fRowMinPrice.value = null
-  fRowMaxPrice.value = null
-  sortKey.value = 'none'
-  sortDir.value = 'desc'
-  spreadMode.value = 'yuan'
-  selectedTemplate.value = ''
-}
-
-// ---- 命名筛选模板（localStorage 持久化） ----
-const FILTER_KEYS = [
-  'fRegions', 'f30dLow', 'f180dLow', 'f24hMatch', 'fMatchWindow', 'fLowStock',
-  'fLightningGap', 'fSizeDip', 'fSold18h', 'fMaxOverseasStock', 'fMaxDomStock',
-  'fMaxSoldHours', 'fMinSpread', 'fMinProfitPct', 'fMinJump', 'fCarTypes',
-  'fZeroStock', 'fMaxNormalStock', 'fMaxLightningStock', 'fMinSafety',
-  'fMaxLatestDays', 'fMinSold7d', 'fMinLnGapPct', 'fMinSizeDipPct',
-  'fRowMinPrice', 'fRowMaxPrice', 'sortKey', 'sortDir', 'spreadMode',
-]
-const filterRefs = {
-  fRegions, f30dLow, f180dLow, f24hMatch, fMatchWindow, fLowStock,
-  fLightningGap, fSizeDip, fSold18h, fMaxOverseasStock, fMaxDomStock,
-  fMaxSoldHours, fMinSpread, fMinProfitPct, fMinJump, fCarTypes,
-  fZeroStock, fMaxNormalStock, fMaxLightningStock, fMinSafety,
-  fMaxLatestDays, fMinSold7d, fMinLnGapPct, fMinSizeDipPct,
-  fRowMinPrice, fRowMaxPrice, sortKey, sortDir, spreadMode,
-}
-function loadTemplates() {
-  try { templates.value = JSON.parse(localStorage.getItem(TEMPLATE_LS_KEY) || '[]') } catch { templates.value = [] }
-}
-function saveTemplate() {
-  const name = (prompt('模板名称：') || '').trim()
-  if (!name) return
-  const values = {}
-  for (const k of FILTER_KEYS) values[k] = JSON.parse(JSON.stringify(filterRefs[k].value))
-  const list = templates.value.filter((t) => t.name !== name)
-  list.push({ name, values })
-  templates.value = list
-  localStorage.setItem(TEMPLATE_LS_KEY, JSON.stringify(list))
-  selectedTemplate.value = name
-}
-function applyTemplate() {
-  const t = templates.value.find((x) => x.name === selectedTemplate.value)
-  if (!t) return
-  for (const k of FILTER_KEYS) {
-    if (k in (t.values || {})) filterRefs[k].value = t.values[k]
-  }
-}
-function deleteTemplate() {
-  if (!selectedTemplate.value) return
-  templates.value = templates.value.filter((t) => t.name !== selectedTemplate.value)
-  localStorage.setItem(TEMPLATE_LS_KEY, JSON.stringify(templates.value))
-  selectedTemplate.value = ''
 }
 
 const filteredItems = computed(() => {
@@ -820,8 +608,10 @@ const filteredItems = computed(() => {
       const regs = r.overseas_regions || []
       if (!fRegions.value.some((fr) => regs.includes(fr))) return false
     }
-    if (f30dLow.value && !r.is_30d_low) return false
-    if (f180dLow.value && !r.is_180d_low) return false
+    if (fLowPriceDays.value === '7' && !r.is_7d_low) return false
+    if (fLowPriceDays.value === '30' && !r.is_30d_low) return false
+    if (fLowPriceDays.value === '90' && !r.is_90d_low) return false
+    if (fLowPriceDays.value === '180' && !r.is_180d_low) return false
     if (f24hMatch.value && !r.is_24h_match) return false
     if (fMatchWindow.value === 'le24' && !r.is_24h_match) return false
     if (fMatchWindow.value === 'gt24' && !(!r.is_24h_match && (r.bargain_estimate || (r.match_hours !== null && r.match_hours !== undefined)))) return false
@@ -834,74 +624,14 @@ const filteredItems = computed(() => {
       if (!hitDom && !hitOs) return false
     }
     if (fLightningGap.value && !(r.lightning_normal_gap && r.lightning_normal_gap >= 100)) return false
-    if (fSizeDip.value && !(r.size_dip_gap && r.size_dip_gap >= 100)) return false
-    if (fSold18h.value && !(r.sold_100_hours !== null && r.sold_100_hours <= 18)) return false
-
-    if (fMaxOverseasStock.value !== null && fMaxOverseasStock.value !== '') {
-      if (r.overseas_stock === null || r.overseas_stock === undefined || r.overseas_stock > Number(fMaxOverseasStock.value)) return false
-    }
-    if (fMaxDomStock.value !== null && fMaxDomStock.value !== '') {
-      if (r.domestic_stock === null || r.domestic_stock === undefined || r.domestic_stock > Number(fMaxDomStock.value)) return false
-    }
-    if (fMaxSoldHours.value !== null && fMaxSoldHours.value !== '') {
-      if (r.sold_100_hours === null || r.sold_100_hours > Number(fMaxSoldHours.value)) return false
-    }
-    if (fMinSpread.value !== null && fMinSpread.value !== '') {
-      const v = spreadMode.value === 'pct' ? r.profit_pct : r.spread
-      if (v === null || v === undefined || v < Number(fMinSpread.value)) return false
-    }
-    if (fMinProfitPct.value !== null && fMinProfitPct.value !== '') {
-      if (r.profit_pct === null || r.profit_pct < Number(fMinProfitPct.value)) return false
-    }
-    if (fMinJump.value !== null && fMinJump.value !== '') {
-      if (r.next_price_jump === null || r.next_price_jump < Number(fMinJump.value)) return false
-    }
-    // ---- PRD 新增筛选 ----
-    if (fCarTypes.value.length) {
-      const cts = r.car_types || []
-      if (!fCarTypes.value.some((c) => cts.includes(c))) return false
-    }
-    if (fZeroStock.value) {
-      const zero = [r.normal_stock, r.lightning_stock, r.domestic_stock, r.overseas_stock].some((v) => v === 0)
-      if (!zero) return false
-    }
-    if (fMaxNormalStock.value !== null && fMaxNormalStock.value !== '') {
-      if (r.normal_stock === null || r.normal_stock === undefined || r.normal_stock > Number(fMaxNormalStock.value)) return false
-    }
-    if (fMaxLightningStock.value !== null && fMaxLightningStock.value !== '') {
-      if (r.lightning_stock === null || r.lightning_stock === undefined || r.lightning_stock > Number(fMaxLightningStock.value)) return false
-    }
-    if (fMinSafety.value !== null && fMinSafety.value !== '') {
-      if (r.safety_margin === null || r.safety_margin === undefined || r.safety_margin < Number(fMinSafety.value)) return false
-    }
-    if (fMaxLatestDays.value !== null && fMaxLatestDays.value !== '') {
-      if (r.latest_sold_hours === null || r.latest_sold_hours === undefined || r.latest_sold_hours > Number(fMaxLatestDays.value) * 24) return false
-    }
-    if (fMinSold7d.value !== null && fMinSold7d.value !== '') {
-      if ((r.sold_7d_count ?? 0) < Number(fMinSold7d.value)) return false
-    }
-    if (fMinLnGapPct.value !== null && fMinLnGapPct.value !== '') {
-      if ((r.lightning_normal_gap_pct ?? 0) < Number(fMinLnGapPct.value)) return false
-    }
-    if (fMinSizeDipPct.value !== null && fMinSizeDipPct.value !== '') {
-      if ((r.size_dip_pct ?? 0) < Number(fMinSizeDipPct.value)) return false
-    }
-    if (fRowMinPrice.value !== null && fRowMinPrice.value !== '') {
-      const p = rowRefPrice(r)
-      if (p === null || p < Number(fRowMinPrice.value)) return false
-    }
-    if (fRowMaxPrice.value !== null && fRowMaxPrice.value !== '') {
-      const p = rowRefPrice(r)
-      if (p === null || p > Number(fRowMaxPrice.value)) return false
-    }
     return true
   })
 })
 
-// ---- 综合评分：当前筛选集合内归一化加权（PRD 默认 价差40/销量30/库存20/安全边际10） ----
+// ---- 综合评分：当前筛选集合内归一化加权（价差40/销量30/库存20/安全边际10） ----
 const scoreMap = computed(() => {
   const rows = filteredItems.value
-  const w = scoreWeights.value
+  const w = DEFAULT_SCORE_WEIGHTS
   const total = (Number(w.spread) || 0) + (Number(w.sales) || 0) + (Number(w.stock) || 0) + (Number(w.safety) || 0) || 100
   const spreads = rows.map((r) => r.spread).filter((v) => v !== null && v !== undefined)
   const safeties = rows.map((r) => r.safety_margin).filter((v) => v !== null && v !== undefined)
@@ -944,34 +674,6 @@ const scoreColor = (v) => {
   if (v >= 40) return 'color: #d97706'
   return 'color: #6b7280'
 }
-
-// 排序后的最终展示列表（表格用它渲染）
-const sortedItems = computed(() => {
-  const rows = [...filteredItems.value]
-  if (sortKey.value === 'none') return rows
-  const val = (r) => {
-    switch (sortKey.value) {
-      case 'score': return rowScore(r)
-      case 'spread': return r.spread
-      case 'profit_pct': return r.profit_pct
-      case 'safety': return r.safety_margin
-      case 'sales_speed': return r.sold_100_hours
-      case 'ln_gap_pct': return r.lightning_normal_gap_pct
-      case 'size_dip_pct': return r.size_dip_pct
-      default: return null
-    }
-  }
-  // 销量速度是耗时：默认「从高到低」意为速度最快在前 → 耗时升序
-  const invert = sortKey.value === 'sales_speed'
-  const dir = (sortDir.value === 'asc' ? -1 : 1) * (invert ? -1 : 1)
-  rows.sort((a, b) => {
-    const va = val(a); const vb = val(b)
-    if (va === null || va === undefined) return 1
-    if (vb === null || vb === undefined) return -1
-    return (vb - va) * dir
-  })
-  return rows
-})
 
 async function api(url, opts = {}) {
   const res = await fetch(url, opts)
@@ -1147,13 +849,11 @@ function onFocus() {
 
 onMounted(async () => {
   loadItems()
-  loadTemplates()
   window.addEventListener('keydown', onEsc)
   window.addEventListener('focus', onFocus)
   try {
     const res = await api('/api/settings')
     if (res.ok && res.settings?.request_gap_seconds) reqGap.value = Number(res.settings.request_gap_seconds)
-    if (res.ok && res.settings?.sourcing_score_weights) scoreWeights.value = res.settings.sourcing_score_weights
   } catch { /* 用默认值 */ }
 })
 onUnmounted(() => {

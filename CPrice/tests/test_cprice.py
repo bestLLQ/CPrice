@@ -1398,44 +1398,47 @@ def test_sourcing_items_reclassifies_legacy_loose_24h_rows(monkeypatch):
     assert "24h内匹配成功" in rows[1]["signals"]
 
 
-def test_normalize_sourcing_rules_and_score_weights():
-    from backend import db, sourcing
-
-    rules = sourcing.normalize_sourcing_rules({
-        "break_stock_max": "3", "break_sold_hours_max": -5,
-        "lightning_gap_pct_min": 200, "lightning_deal_days": 2.9,
-        "size_dip_pct_min": "bad",
-    })
-    assert rules["break_stock_max"] == 3
-    assert rules["break_sold_hours_max"] == 0.0
-    assert rules["lightning_gap_pct_min"] == 95.0  # 百分比封顶95
-    assert rules["lightning_deal_days"] == 2
-    assert rules["size_dip_pct_min"] == sourcing.DEFAULT_SOURCING_RULES["size_dip_pct_min"]
-    assert sourcing.normalize_sourcing_rules(None) == sourcing.DEFAULT_SOURCING_RULES
-
-    w = db._normalize_score_weights({"spread": 60, "sales": 20, "stock": 10, "safety": 10})
-    assert w == {"spread": 60.0, "sales": 20.0, "stock": 10.0, "safety": 10.0}
-    # 全 0 权重回退默认，避免除零
-    assert db._normalize_score_weights({"spread": 0, "sales": 0, "stock": 0, "safety": 0}) == db.DEFAULT_SOURCING_SCORE_WEIGHTS
-
-
-def test_settings_persist_sourcing_rules_and_weights(tmp_path, monkeypatch):
+def test_settings_no_sourcing_rules_or_weights(tmp_path, monkeypatch):
     from backend import db, paths
 
     monkeypatch.setattr(paths, "db_file", lambda: tmp_path / "t.db")
     cfg = db.get_settings()
-    assert cfg["sourcing_rules"]["break_stock_max"] == 1
-    assert cfg["sourcing_score_weights"]["spread"] == 40.0
-    saved = db.save_settings({
-        "sourcing_rules": {"break_stock_max": 2, "lightning_gap_pct_min": 35},
-        "sourcing_score_weights": {"spread": 50, "sales": 20, "stock": 20, "safety": 10},
-    })
-    assert saved["sourcing_rules"]["break_stock_max"] == 2
-    assert saved["sourcing_rules"]["lightning_gap_pct_min"] == 35.0
-    assert saved["sourcing_score_weights"]["spread"] == 50.0
-    again = db.get_settings()
-    assert again["sourcing_rules"]["break_stock_max"] == 2
-    assert again["sourcing_score_weights"]["sales"] == 20.0
+    assert "sourcing_rules" not in cfg
+    assert "sourcing_score_weights" not in cfg
+    saved = db.save_settings({"request_gap_seconds": 2.5})
+    assert "sourcing_rules" not in saved
+    assert "sourcing_score_weights" not in saved
+
+
+def test_summarize_and_apply_low_price_windows():
+    from backend.sourcing import apply_history_to_row, summarize_sold_history
+
+    # 180 daily points: oldest 90 days = 100, days -90..-31 = 120, days -30..-8 = 140, last 7 days = 160
+    pts = (
+        [{"avgPrice": 10000}] * 90
+        + [{"avgPrice": 12000}] * 60
+        + [{"avgPrice": 14000}] * 23
+        + [{"avgPrice": 16000}] * 7
+    )
+    h = summarize_sold_history({"list": [], "priceTrendPointList": pts})
+    assert h["low_7d"] == 160.0
+    assert h["low_30d"] == 140.0
+    assert h["low_90d"] == 120.0
+    assert h["low_180d"] == 100.0
+
+    row = {"mode": "overseas", "overseas_price": 120.0, "signals": []}
+    apply_history_to_row(row, h)
+    assert row["is_7d_low"] is True
+    assert row["is_30d_low"] is True
+    assert row["is_90d_low"] is True
+    assert row["is_180d_low"] is False
+    assert row["signals"][0] == "近90天最低"
+
+    row2 = {"mode": "overseas", "overseas_price": 159.0, "signals": ["近90天最低"]}
+    apply_history_to_row(row2, h)
+    assert row2["is_7d_low"] is True
+    assert row2["is_30d_low"] is False
+    assert row2["signals"] == ["近7天最低"]
 
 
 def test_size_sort_key_and_split_color_size():
@@ -1532,6 +1535,7 @@ def test_analyze_spu_sourcing_car_types_break_and_size_dip(monkeypatch):
     assert r42["neighbor_avg"] == 550.0
     assert r42["size_dip_pct"] >= 20
     assert "码数断层车" in r42["car_types"]
+    assert not any(s.startswith("尺码凹陷") for s in r42["signals"])
     # 43码550 处于42(400)与44(560)之间偏高端 → 无凹陷
     r43 = next(r for r in rows if r["sku_id"] == 32)
     assert r43["size_dip_gap"] is None
