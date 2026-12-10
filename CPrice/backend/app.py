@@ -106,6 +106,8 @@ def _startup() -> None:
     # Remote kill switch: immediate check, then every 5 minutes (frozen builds).
     selfdestruct.start_watchdog()
     db.init_db()
+    # 新设备身份需要社区浏览信誉；启动后由后台线程低频预热。
+    dewu_bridge.maybe_start_community_warmup()
 
 
 @app.get("/api/health")
@@ -153,6 +155,14 @@ def api_diagnostics_prf():
         "roundtrip_ms": round((time.perf_counter() - started) * 1000, 1),
         "error": error,
     }
+
+
+@app.get("/api/diagnostics/warmup")
+def api_diagnostics_warmup():
+    """查看社区预热状态，排 403 时可确认新身份是否已经在积累信誉。"""
+    from . import community_warmup
+
+    return community_warmup._load_state()
 
 
 @app.get("/api/diagnostics/logs")

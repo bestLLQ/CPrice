@@ -312,7 +312,29 @@ def _save_login_result(state: dict[str, Any], resp: dict[str, Any], phone: str) 
         "login_version": getattr(login572, "VERSION", "5.72.0"),
     })
     login572.save_state(str(session_file()), state)
+    maybe_start_community_warmup()
     return state
+
+
+def maybe_start_community_warmup() -> None:
+    """登录态存在时，后台做社区浏览预热（新身份 403 需要行为信誉）。
+
+    绝不重建/轮换设备，也不会阻塞登录或启动；上次预热 6 小时内则等下一窗口。
+    """
+    try:
+        from . import community_warmup
+        from dewu572.client import Session
+
+        st = auth_status()
+        if not st.get("logged_in"):
+            return
+        session = Session.from_device(str(session_file()), str(profile_file()))
+        community_warmup.start_background(session)
+    except Exception:
+        import logging
+
+        logging.getLogger("cprice.warmup").warning(
+            "community warmup scheduler failed", exc_info=True)
 
 
 def _device_fields() -> dict[str, Any]:
