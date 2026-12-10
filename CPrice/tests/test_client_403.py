@@ -186,6 +186,24 @@ def _device_files(tmp_path, skc, sk="s" * 92, jwt_sk=None):
     return sf, pf
 
 
+def test_skc_is_session_constant_on_every_request():
+    """skc 必须每次原样发送会话常量（21/36 位、adw2/adwx 都一样）。
+
+    2026-12-10 A/B 实测：服务端把 skc 内容与会话绑定——固定 skc 200、
+    每请求换新 skc 立刻 403、换回原值立刻恢复 200。发送层绝不允许现生成。
+    """
+    from dewu572 import client
+
+    for sks, skc in (("1,adwx", "c" * 35 + "4"),
+                     ("1,adwx", "c" * 21),
+                     ("0,adw2", "c" * 21)):
+        s = client.Session(headers={"sks": sks, "skc": skc},
+                           jwt_uuid="a" * 32)
+        assert s._headers(100)["skc"] == skc
+        assert s._headers(100)["skc"] == skc
+        assert s.headers["skc"] == skc
+
+
 def test_from_device_keeps_valid_36char_skc(tmp_path):
     """adwx 加密通道真机 skc 为 36 位，必须原样保留，不得重铸。"""
     from dewu572 import client

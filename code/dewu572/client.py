@@ -308,10 +308,11 @@ class Session:
         token = st.get("x_auth_token") or ""
         login_token = st.get("login_token") or ""
         adi_pool = st.get("adi_pool") or [st.get("adi", "")]
-        # 会话里保存的 skc 必须原样复用。真机抓包实测两种合法长度：
+        # 会话里保存的 skc 必须原样复用。真机抓包两种合法长度：
         # sks=0,adw2（明文通道）配 21 位会话常量；sks=1,adwx（加密通道）
-        # 配 36 位。21/36 位都合法，绝不能重铸——重铸合法 skc 等于告诉
-        # 服务端“设备环境变了”。只有缺失或 42 位等旧副本坏格式才修复。
+        # 配 36 位。21/36 位都合法，绝不能重铸——2026-12-10 A/B 实测：
+        # 服务端把 skc 内容与会话绑定，换新 skc 立刻 403，换回原值立刻 200。
+        # 只有缺失或 42 位等旧副本坏格式才修复。
         skc = str(st.get("skc") or st.get("skc_signed") or "").strip()
         if len(skc) not in (21, 36):
             if skc:
@@ -399,6 +400,13 @@ class Session:
             if k.lower() in SKIP or v == "":
                 continue
             out[k] = v
+        # skc 必须原样发送会话常量，绝不能每请求现生成！
+        # 2026-12-10 A/B 实测（KB2000 会话，detailV5，间隔 5s）：
+        #   固定会话 skc(36位) → 200；每请求换新 36 位 skc → 403「请求已拒绝」；
+        #   换回固定 skc → 立刻恢复 200。
+        # 结论：服务端把 skc 内容与会话绑定（记录首次值），陌生 skc 直接拒。
+        # 真机 adwx 每请求 skc 不同是因为真机 skc 由服务端可校验的 VMP 算法
+        # 派生；我们离线随机值只有「会话内固定」这一种被服务端接受的用法。
         out["Content-Type"] = "application/json; charset=utf-8"
         out["Content-Length"] = str(body_len)
         out["Accept-Encoding"] = "gzip"
