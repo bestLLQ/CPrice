@@ -95,16 +95,30 @@ python run.py
 以下结论全部来自真机抓包复核 + 正常会话上的低频 A/B 对照实验（每组只改一个变量），
 是 `code/dewu572/client.py` 相关逻辑的依据，**不要凭直觉推翻**：
 
-### 1. 403「请求已拒绝」是账号×端点级风控，不是参数错误
+### 1. 403「请求已拒绝」= 新设备身份无信誉的敏感端点风控，不是参数错误
 
-- 同一会话、同一套 headers：`search/list` 稳定 403，而 `screen / count / detailV5 /
+2026-12-10 交叉实验闭环后的最终定性（推翻早先「冷却 30~60 分钟 / 换网络」的说法）：
+
+- 同一会话、同一套 headers：新身份 `search/list` 稳定 403，而 `screen / count /
   skuSelector / last-sold-list / querySkuPriceList / buy-layer` 等全部 200。
 - 逐项变体（skc 21/36 位、±ipvx、±skt、±Cookie、真机 5.83 body 形状、极简 body、
   换 `ice/search/list` 路径……）对 `search/list` 的 403 **全部无效**。
-- 换完全合规的另一账号（sk==JWT.SK、36 位 skc）发 `search/list` 也 403。
-- 定性：新登录设备身份、或此前触发过 485 的账号，搜索等敏感端点会被冷却
-  **30~60 分钟**；期间反复重试会续冷却。手机真机正常是因为长期设备信誉。
-  **应对：等待冷却 / 换网络 / 换账号，而不是改参数或重建身份。**
+- **同代码、同加密引擎、同 Mac 网络下的身份对照**：
+  - KB2000 老身份（2026-11-21 铸 SK+登录）：`search/list` **200 n=21**、detailV5 200；
+  - Mac 新账号（SM-S921B）：`search/list` **403**；
+  - 用户 Windows 新身份（OPPO PJH110，17:17 重建→17:20 短信登录成功→17:22 首搜）：
+    在 Windows 本机 403，**把它的 session+profile 拿到 Mac 网络（完全不同 IP）发
+    也是 403×2** → 排除 IP 因素，403 跟着身份走。
+- SK 铸造方式无差异：KB2000 的 SK 同样是 sk_mint 空 records 铸的
+  （`5.72.0/参数分析.md`），与 CPrice `mint_sk_inprocess()` 完全同路。
+- 历史印证：KB2000 当年 11-21 全新铸出+登录后 search/detailV5/querySkuPriceList
+  **同样全 403**，换 SOCKS5 家宽 IP 无效（`参数分析.md` §10.4）；11-23 用 Recommand
+  项目做过社区搜索/主页/动态/关注/Sensors 埋点等真实浏览「养号」
+  （`Recommand/runtime/journey_ryoma_*.jsonl`，全部 200），19 天后敏感接口放行。
+- **结论：新 mint 身份的敏感端点默认 403，与协议参数无关；放行需要
+  「社区行为养号 + 天级时间」积累身份信誉。等待 30~60 分钟或换网络都无效，
+  反复重试更无益。可行路径：①用已养熟的老身份；②对新身份做社区浏览预热
+  （Recommand 已有完整 6.3.0 链路可移植）；③正常使用等待天级放行。**
 
 ### 2. skc 是「会话绑定的常量」，绝不能每请求换新
 

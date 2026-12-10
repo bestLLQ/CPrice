@@ -151,7 +151,7 @@ def failure_message(status: int, obj) -> str:
         "auth_expired": "登录已过期，请重新登录",
         "rate_limited": "请求过于频繁，已触发风控冷却，请 60~90 秒后再试",
         "device_rejected": "设备环境异常，请重建身份或重新登录",
-        "forbidden": "403 是该接口的账号级风控冷却（实测同会话其它接口正常、同账号真机正常）：新登录设备或此前触发过 485 的账号，搜索等敏感接口会被冷却 30~60 分钟。请等待后重试或换网络/账号；不是参数错误，也不是账号被封",
+        "forbidden": "403 是新设备身份无信誉的敏感端点风控（实测与参数无关、换 IP 无效）：新铸身份即使登录成功，搜索/详情等敏感接口默认 403，需社区浏览行为养号并经过天级时间才放行（老身份 KB2000 对照全 200）。不是参数错误，也不是账号被封；反复重试无益",
         "http_error": "上游接口返回异常状态",
         "business_error": "业务请求失败",
     }
@@ -578,7 +578,7 @@ class Session:
                 logger.warning(
                     "dewu %s http=403 (%s) 服务端msg=%r%s",
                     path, kind_error, server_msg,
-                    "（端点级风控：同账号真机正常时请等待 30~60 分钟或换网络）"
+                    "（新身份无信誉风控：与参数无关、换 IP 无效，需养号+天级时间；老身份对照正常）"
                     if kind_error == "forbidden" else "",
                 )
             if not rate_retry_done and retryable:
