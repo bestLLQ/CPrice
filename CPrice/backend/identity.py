@@ -261,10 +261,10 @@ def evolve_runtime_telemetry(prof: dict[str, Any], now_ms: int | None = None) ->
         _set("battery_level", round(level_rng.uniform(45.0, 85.0), 1))
     if not _valid_number(prof.get("battery_drain_per_hour"), 2.0, 8.0):
         _set("battery_drain_per_hour",
-             round(rate_rng.uniform(3.0, 6.0) * capacity_factor, 3))
+             round(_clamp(rate_rng.uniform(3.0, 6.0) * capacity_factor, 3.0, 6.0), 3))
     if not _valid_number(prof.get("battery_charge_per_hour"), 8.0, 36.0):
         _set("battery_charge_per_hour",
-             round(rate_rng.uniform(18.0, 24.0) / capacity_factor, 3))
+             round(_clamp(rate_rng.uniform(18.0, 24.0) / capacity_factor, 18.0, 24.0), 3))
     if prof.get("is_charging") not in (0, 1):
         _set("is_charging", 0 if _runtime_rng(
             prof, "charging-initial").random() < 0.75 else 1)
