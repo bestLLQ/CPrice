@@ -3,7 +3,8 @@
     <header class="topbar">
       <div class="brand-title">
         <span>CPrice</span>
-        <div class="tabs" style="margin: 0 0 0 12px; width: 300px">
+        <div class="tabs" style="margin: 0 0 0 12px; width: 420px">
+          <button class="tab-btn" :class="{ active: activeTab === 'login' }" @click="activeTab = 'login'">用户登录</button>
           <button class="tab-btn" :class="{ active: activeTab === 'sourcing' }" @click="activeTab = 'sourcing'">全站选品找货</button>
           <button class="tab-btn" :class="{ active: activeTab === 'deepseek' }" @click="activeTab = 'deepseek'">验证码 / DeepSeek</button>
         </div>
@@ -13,14 +14,14 @@
         <span v-if="auth.logged_in" class="badge">
           已登录：{{ auth.phone || auth.user_id }} (UID: {{ auth.user_id }})
         </span>
-        <span v-else class="badge off">未登录</span>
+        <span v-else class="badge off" style="cursor: pointer" @click="activeTab = 'login'">未登录</span>
         <button v-if="auth.logged_in" class="btn" @click="handleLogout">退出登录</button>
       </div>
     </header>
 
-    <!-- 账号登录卡片（未登录时显示） -->
-    <section v-if="!auth.logged_in" class="card" style="max-width: 520px; margin: 0 auto 14px">
-      <h3>账号登录</h3>
+    <!-- 用户登录独立页 -->
+    <section v-if="activeTab === 'login'" class="card" style="max-width: 520px; margin: 16px auto">
+      <h3>用户登录</h3>
       <div class="device-info">
         <div class="row" style="justify-content: space-between">
           <span>当前设备：<b>{{ deviceLabel }}</b></span>
@@ -36,36 +37,49 @@
           {{ deviceBusy ? '正在生成...' : '重建设备身份' }}
         </button>
       </div>
-      <div class="tabs">
-        <button class="tab-btn" :class="{ active: loginMode === 'sms' }" @click="loginMode = 'sms'">SMS 短信登录</button>
-        <button class="tab-btn" :class="{ active: loginMode === 'pwd' }" @click="loginMode = 'pwd'">密码登录</button>
-      </div>
-      <div class="field">
-        <label>手机号</label>
-        <input v-model="phone" type="text" placeholder="请输入 11 位手机号" />
-      </div>
-      <template v-if="loginMode === 'sms'">
-        <div class="field">
-          <label>短信验证码</label>
-          <div class="row">
-            <input v-model="smsCode" type="text" placeholder="输入验证码" />
-            <button class="btn" :disabled="smsBusy || smsCooldown > 0 || !phone" @click="sendSms">
-              {{ smsBusy ? '发送中...' : (smsCooldown > 0 ? `${smsCooldown}s` : '发送验证码') }}
-            </button>
-          </div>
+
+      <template v-if="auth.logged_in">
+        <div class="msg ok" style="margin-top: 12px">
+          当前已登录：<b>{{ auth.phone || auth.user_id }}</b>（UID: {{ auth.user_id }}）
         </div>
-        <button class="btn primary" style="width: 100%" :disabled="authBusy || !phone || !smsCode" @click="doSmsLogin">
-          {{ authBusy ? '登录中...' : 'SMS 登录' }}
-        </button>
+        <div class="row" style="margin-top: 12px; gap: 8px">
+          <button class="btn primary" style="flex: 1" @click="activeTab = 'sourcing'">前往全站选品找货</button>
+          <button class="btn" @click="handleLogout">退出登录</button>
+        </div>
       </template>
+
       <template v-else>
-        <div class="field">
-          <label>密码</label>
-          <input v-model="password" type="password" placeholder="请输入登录密码" />
+        <div class="tabs">
+          <button class="tab-btn" :class="{ active: loginMode === 'sms' }" @click="loginMode = 'sms'">SMS 短信登录</button>
+          <button class="tab-btn" :class="{ active: loginMode === 'pwd' }" @click="loginMode = 'pwd'">密码登录</button>
         </div>
-        <button class="btn primary" style="width: 100%" :disabled="authBusy || !phone || !password" @click="doPwdLogin">
-          {{ authBusy ? '登录中...' : '密码登录' }}
-        </button>
+        <div class="field">
+          <label>手机号</label>
+          <input v-model="phone" type="text" placeholder="请输入 11 位手机号" />
+        </div>
+        <template v-if="loginMode === 'sms'">
+          <div class="field">
+            <label>短信验证码</label>
+            <div class="row">
+              <input v-model="smsCode" type="text" placeholder="输入验证码" />
+              <button class="btn" :disabled="smsBusy || smsCooldown > 0 || !phone" @click="sendSms">
+                {{ smsBusy ? '发送中...' : (smsCooldown > 0 ? `${smsCooldown}s` : '发送验证码') }}
+              </button>
+            </div>
+          </div>
+          <button class="btn primary" style="width: 100%" :disabled="authBusy || !phone || !smsCode" @click="doSmsLogin">
+            {{ authBusy ? '登录中...' : 'SMS 登录' }}
+          </button>
+        </template>
+        <template v-else>
+          <div class="field">
+            <label>密码</label>
+            <input v-model="password" type="password" placeholder="请输入登录密码" />
+          </div>
+          <button class="btn primary" style="width: 100%" :disabled="authBusy || !phone || !password" @click="doPwdLogin">
+            {{ authBusy ? '登录中...' : '密码登录' }}
+          </button>
+        </template>
       </template>
       <div v-if="authMsg" class="msg" :class="authOk ? 'ok' : 'err'">{{ authMsg }}</div>
     </section>
