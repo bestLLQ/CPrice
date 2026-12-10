@@ -221,6 +221,8 @@ def _extract_login_credentials(resp: dict[str, Any]) -> tuple[str, str, dict[str
         match = re.search(r"(?:^|[;,]\s*)duToken=([^;,\s]+)", cookie, re.IGNORECASE)
         if match:
             login_tok = urllib.parse.unquote(match.group(1).strip('"\''))
+    if not login_tok:
+        login_tok = _header_value(headers, "duToken")
 
     return x_tok.strip(), login_tok.strip(), data
 
