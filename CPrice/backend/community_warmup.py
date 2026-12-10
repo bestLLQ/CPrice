@@ -89,7 +89,7 @@ def _plaintext_headers(session: Any, body_len: int, ts: str) -> dict[str, str]:
         "Content-Type": "application/x-www-form-urlencoded" if body_len else "",
         "timestamp": ts,
         "sks": "0,adw2",
-        "skc": skc[:21] if len(skc) > 21 else skc,
+        "skc": skc,
     })
     if body_len:
         out["Content-Length"] = str(body_len)

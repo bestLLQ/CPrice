@@ -634,6 +634,20 @@ def _recover_device_sk() -> str:
     return identity.refresh_sk("http-403")
 
 
+def configured_proxy() -> str:
+    """Return UI-configured proxy URL, falling back to DEWU_PROXY env var."""
+    import os
+    try:
+        from . import db
+
+        val = str(db.get_settings().get("proxy") or "").strip()
+        if val:
+            return val
+    except Exception:  # noqa: BLE001
+        pass
+    return str(os.environ.get("DEWU_PROXY") or "").strip()
+
+
 def get_session():
     from dewu572 import client as client_mod
 
@@ -655,7 +669,7 @@ def get_session():
     if not st["logged_in"]:
         raise RuntimeError("设备身份已更新，请重新登录")
     _apply_pacing()
-    return Session.from_device(str(session_file()), str(profile_file()))
+    return Session.from_device(str(session_file()), str(profile_file()), proxy=configured_proxy())
 
 
 def extract_categories(search_resp: dict[str, Any]) -> list[dict[str, Any]]:

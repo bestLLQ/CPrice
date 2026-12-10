@@ -50,40 +50,101 @@ def jwt_payload(token: str) -> dict:
         return {}
 
 
-# 本机公网 IPv4 缓存（真机 5.72 请求头带 ipvx；只在首次用到时探测一次）。
+# 本机公网 IPv4 缓存（真机 5.72 请求头带 ipvx；按 proxy 分桶缓存 10 分钟，
+# 切换代理或网络后自动刷新，避免 ipvx 与真实出口 IP 长期失配）。
+_PUBLIC_IP_TTL = 600.0
 _public_ip_cache: str = ""
-_public_ip_probed = False
+_public_ip_probed = False  # 供单测 conftest.py 禁用真实外网探测
+_public_ip_by_proxy: dict[str, tuple[float, str]] = {}
+_IP_PROBE_URLS = (
+    "https://api.ipify.org",
+    "https://ifconfig.me/ip",
+)
 
 
-def _public_ipv4() -> str:
-    global _public_ip_cache, _public_ip_probed
+def _is_ipv4(text: str) -> bool:
+    parts = text.split(".")
+    return len(parts) == 4 and all(x.isdigit() and 0 <= int(x) <= 255 for x in parts)
+
+
+def _probe_ipv4(proxy: str = "", timeout: int = 4) -> tuple[str, str]:
+    """Return ``(ipv4, error_message)`` through *proxy* (or direct when empty)."""
+    last_err = ""
+    for url in _IP_PROBE_URLS:
+        cmd = [_CURL_BIN, "-sS", "-4", "-m", str(timeout), url]
+        if proxy:
+            cmd[1:1] = ["-x", proxy]
+        try:
+            text, err = _curl_text_with_err(cmd, timeout=timeout + 3)
+        except Exception as exc:  # noqa: BLE001
+            last_err = str(exc)
+            continue
+        ip = (text or "").strip()
+        if _is_ipv4(ip):
+            return ip, ""
+        last_err = err or f"非 IPv4 响应: {ip[:60]!r}"
+    return "", last_err or "出口 IP 探测失败"
+
+
+def _public_ipv4(proxy: str = "") -> str:
     if _public_ip_probed:
-        return _public_ip_cache
-    _public_ip_probed = True
-    try:
-        r = _curl_text([
-            _CURL_BIN, "-sS", "-4", "-m", "3", "https://api.ipify.org",
-        ])
-        text = (r or "").strip()
-        parts = text.split(".")
-        if len(parts) == 4 and all(x.isdigit() and 0 <= int(x) <= 255 for x in parts):
-            _public_ip_cache = text
-            logger.info("detected public ipv4 for ipvx header: %s", text)
-    except Exception:  # noqa: BLE001 - 探测失败只是少一个仿真头
-        logger.debug("public ipv4 probe failed", exc_info=True)
-    return _public_ip_cache
+        return _public_ip_cache if isinstance(_public_ip_cache, str) else ""
+    key = (proxy or "").strip()
+    now = time.monotonic()
+    cached = _public_ip_by_proxy.get(key)
+    if cached and now - cached[0] < _PUBLIC_IP_TTL:
+        return cached[1]
+    ip, _err = _probe_ipv4(proxy=key, timeout=3)
+    _public_ip_by_proxy[key] = (now, ip)
+    if ip:
+        logger.info("detected public ipv4 for ipvx header (proxy=%s): %s",
+                    "on" if key else "direct", ip)
+    return ip
 
 
-def _curl_text(cmd: list) -> str:
+def test_proxy(proxy: str = "") -> dict:
+    """Test connectivity through *proxy* (or direct when empty) and return egress IPv4."""
+    p = (proxy or "").strip()
+    if p and "://" not in p:
+        p = "http://" + p
+    t0 = time.perf_counter()
+    ip, err = _probe_ipv4(proxy=p, timeout=8)
+    latency_ms = round((time.perf_counter() - t0) * 1000, 1)
+    if ip:
+        _public_ip_by_proxy[p] = (time.monotonic(), ip)
+        return {
+            "ok": True,
+            "proxy": p,
+            "ip": ip,
+            "latency_ms": latency_ms,
+            "msg": f"{'代理' if p else '直连'}可用，出口 IP：{ip}（{latency_ms} ms）",
+        }
+    return {
+        "ok": False,
+        "proxy": p,
+        "ip": "",
+        "latency_ms": latency_ms,
+        "msg": f"{'代理' if p else '直连'}连接失败：{err}",
+    }
+
+
+def _curl_text_with_err(cmd: list, timeout: int = 6) -> tuple[str, str]:
     import subprocess
     kwargs = {}
     if os.name == "nt":
         kwargs["creationflags"] = getattr(
             subprocess, "CREATE_NO_WINDOW", 0x08000000)
-    r = subprocess.run(cmd, capture_output=True, timeout=6, **kwargs)
+    r = subprocess.run(cmd, capture_output=True, timeout=timeout, **kwargs)
+    out = (r.stdout or b"").decode("utf-8", "replace")
+    err = (r.stderr or b"").decode("utf-8", "replace").strip()
     if r.returncode != 0:
-        return ""
-    return (r.stdout or b"").decode("utf-8", "replace")
+        return "", err or f"curl exit code {r.returncode}"
+    return out, ""
+
+
+def _curl_text(cmd: list) -> str:
+    out, _err = _curl_text_with_err(cmd, timeout=6)
+    return out
 
 
 def _atomic_write_json(path: str, obj: dict) -> None:
@@ -271,6 +332,7 @@ class Session:
     headers: dict = field(default_factory=dict)
     jwt_uuid: str = ""
     proxy: str = ""
+    ltk_suffix: str = ""
 
     @classmethod
     def from_request_file(cls, path: str) -> "Session":
@@ -357,8 +419,19 @@ class Session:
                     _atomic_write_json(profile_path, prof)
                 except OSError:
                     logger.warning("回写 profile sk 失败", exc_info=True)
+        import secrets
+        from .device import ALT
+        ltk_suffix = str(st.get("ltk_suffix") or "").strip()
+        if len(ltk_suffix) != 6:
+            ltk_suffix = "".join(secrets.choice(ALT) for _ in range(6))
+            st["ltk_suffix"] = ltk_suffix
+            try:
+                _atomic_write_json(session_path, st)
+            except OSError:
+                pass
+        proxy = (proxy if proxy is not None else os.environ.get("DEWU_PROXY", "")).strip()
         headers = {
-            "ltk": new_ltk(st.get("ltk_suffix") or ""),
+            "ltk": new_ltk(ltk_suffix),
             "app_build": "5.72.0.10",
             "cookieToken": login_token,
             "webua": ("Dalvik/2.1.0 (Linux; U; Android %s; %s Build/%s)"
@@ -380,11 +453,10 @@ class Session:
             "dps": "1", "sks": "1,adwx",
             "skc": skc,
             "adi": adi_pool[0] if adi_pool else "",
-            "ipvx": _public_ipv4(),
+            "ipvx": _public_ipv4(proxy),
             "Cookie": ("duToken=" + login_token) if login_token else "",
         }
-        proxy = proxy if proxy is not None else os.environ.get("DEWU_PROXY", "")
-        return cls(headers=headers, jwt_uuid=uuid_from_jwt(token), proxy=proxy)
+        return cls(headers=headers, jwt_uuid=uuid_from_jwt(token), proxy=proxy, ltk_suffix=ltk_suffix)
 
     def base_body(self) -> dict:
         h = self.headers
@@ -407,6 +479,9 @@ class Session:
         # 结论：服务端把 skc 内容与会话绑定（记录首次值），陌生 skc 直接拒。
         # 真机 adwx 每请求 skc 不同是因为真机 skc 由服务端可校验的 VMP 算法
         # 派生；我们离线随机值只有「会话内固定」这一种被服务端接受的用法。
+        if self.ltk_suffix:
+            from .device import new_ltk
+            out["ltk"] = new_ltk(self.ltk_suffix)
         out["Content-Type"] = "application/json; charset=utf-8"
         out["Content-Length"] = str(body_len)
         out["Accept-Encoding"] = "gzip"

@@ -10,6 +10,14 @@
         </div>
       </div>
       <div class="row">
+        <button
+          class="btn mini"
+          :class="{ accent: !!savedProxy }"
+          title="配置 HTTP / SOCKS5 网络代理"
+          @click="openProxyModal"
+        >
+          {{ savedProxy ? '代理: 已开启' : '代理设置' }}
+        </button>
         <button class="btn mini" title="查看运行日志与 PRF 加速状态" @click="openDiagModal">诊断日志</button>
         <span v-if="auth.logged_in" class="badge">
           已登录：{{ auth.phone || auth.user_id }} (UID: {{ auth.user_id }})
@@ -86,6 +94,43 @@
 
     <SourcingTab v-if="activeTab === 'sourcing'" />
     <DeepSeekTab v-if="activeTab === 'deepseek'" />
+
+    <!-- 代理配置弹窗 -->
+    <div v-if="proxyModal.open" class="modal-mask" @click.self="proxyModal.open = false">
+      <div class="modal" style="width: 560px">
+        <div class="modal-head">
+          <div>
+            <div style="font-weight: 600; font-size: 15px">网络代理设置</div>
+            <div style="font-size: 12px; color: #6b7280; margin-top: 2px">
+              留空则直连；支持 http:// / https:// / socks5:// / socks5h://（可带账号密码）
+            </div>
+          </div>
+          <button class="btn mini" @click="proxyModal.open = false">✕</button>
+        </div>
+        <div class="modal-body" style="padding: 16px">
+          <div class="field">
+            <label>代理地址</label>
+            <input
+              v-model="proxyModal.input"
+              type="text"
+              placeholder="例如：http://127.0.0.1:7890 或 socks5h://user:pass@1.2.3.4:1080"
+            />
+          </div>
+          <div class="row" style="gap: 8px; margin-top: 12px">
+            <button class="btn primary" :disabled="proxyModal.saving" @click="saveProxySetting">
+              {{ proxyModal.saving ? '保存中...' : '保存设置' }}
+            </button>
+            <button class="btn" :disabled="proxyModal.testing" @click="testProxySetting">
+              {{ proxyModal.testing ? '测试中...' : '测试连通' }}
+            </button>
+            <button class="btn" :disabled="proxyModal.saving" @click="clearProxySetting">清空直连</button>
+          </div>
+          <div v-if="proxyModal.msg" class="msg" :class="proxyModal.ok ? 'ok' : 'err'" style="margin-top: 12px">
+            {{ proxyModal.msg }}
+          </div>
+        </div>
+      </div>
+    </div>
 
     <!-- 诊断日志弹窗 -->
     <div v-if="diagModal.open" class="modal-mask" @click.self="diagModal.open = false">
@@ -324,8 +369,86 @@ async function copyDiagLogs() {
   }
 }
 
+const savedProxy = ref('')
+const proxyModal = ref({
+  open: false,
+  input: '',
+  saving: false,
+  testing: false,
+  msg: '',
+  ok: true,
+})
+
+async function loadProxySetting() {
+  try {
+    const res = await api('/api/settings')
+    if (res.ok && res.settings) {
+      savedProxy.value = String(res.settings.proxy || '').trim()
+    }
+  } catch {
+    // ignore startup fetch error
+  }
+}
+
+async function openProxyModal() {
+  await loadProxySetting()
+  proxyModal.value.input = savedProxy.value
+  proxyModal.value.msg = ''
+  proxyModal.value.open = true
+}
+
+async function saveProxySetting() {
+  proxyModal.value.saving = true
+  proxyModal.value.msg = ''
+  try {
+    const val = proxyModal.value.input.trim()
+    const res = await api('/api/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ proxy: val }),
+    })
+    if (res.ok) {
+      savedProxy.value = String(res.settings?.proxy || '').trim()
+      proxyModal.value.ok = true
+      proxyModal.value.msg = savedProxy.value ? `已保存代理：${savedProxy.value}` : '已切换为直连'
+    } else {
+      proxyModal.value.ok = false
+      proxyModal.value.msg = res.msg || '保存失败'
+    }
+  } catch (e) {
+    proxyModal.value.ok = false
+    proxyModal.value.msg = `保存失败：${e?.message || e}`
+  } finally {
+    proxyModal.value.saving = false
+  }
+}
+
+async function clearProxySetting() {
+  proxyModal.value.input = ''
+  await saveProxySetting()
+}
+
+async function testProxySetting() {
+  proxyModal.value.testing = true
+  proxyModal.value.msg = ''
+  try {
+    const res = await api('/api/settings/proxy/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ proxy: proxyModal.value.input.trim() }),
+    })
+    proxyModal.value.ok = !!res.ok
+    proxyModal.value.msg = res.msg || (res.ok ? '连通成功' : '连通失败')
+  } catch (e) {
+    proxyModal.value.ok = false
+    proxyModal.value.msg = `测试失败：${e?.message || e}`
+  } finally {
+    proxyModal.value.testing = false
+  }
+}
+
 onMounted(async () => {
-  await refreshAuth()
+  await Promise.all([refreshAuth(), loadProxySetting()])
 })
 
 onUnmounted(() => {

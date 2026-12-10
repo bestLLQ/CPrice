@@ -79,11 +79,16 @@ class DeepSeekSettings(BaseModel):
     timeout: float = 20
 
 
+class ProxyTestReq(BaseModel):
+    proxy: str | None = None
+
+
 class SettingsReq(BaseModel):
     custom_keywords: list[str] | None = None
     request_gap_seconds: float | None = None
     max_pages_per_query: int | None = None
     max_products_per_query: int | None = None
+    proxy: str | None = None
     deepseek: DeepSeekSettings | None = None
 
 
@@ -609,6 +614,19 @@ def api_get_settings():
 def api_save_settings(req: SettingsReq):
     saved = db.save_settings(req.model_dump(exclude_none=True))
     return {"ok": True, "settings": saved}
+
+
+@app.post("/api/settings/proxy/test")
+def api_proxy_test(req: ProxyTestReq | None = None):
+    """测试代理（或直连）连通性并返回出口 IPv4 与延迟。"""
+    from dewu572 import client as client_mod
+
+    proxy = (
+        str(req.proxy).strip()
+        if (req is not None and req.proxy is not None)
+        else dewu_bridge.configured_proxy()
+    )
+    return client_mod.test_proxy(proxy)
 
 
 @app.post("/api/deepseek/test")

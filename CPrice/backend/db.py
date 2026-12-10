@@ -131,6 +131,7 @@ def init_db() -> None:
                     "request_gap_seconds": 3.0,
                     "max_pages_per_query": 2,
                     "max_products_per_query": 40,
+                    "proxy": "",
                     "deepseek": dict(DEFAULT_DEEPSEEK),
                 }, ensure_ascii=False)),
             )
@@ -143,6 +144,7 @@ def get_settings() -> dict[str, Any]:
         if row:
             cfg = json.loads(row["value_json"])
             cfg["deepseek"] = _normalize_deepseek(cfg.get("deepseek"))
+            cfg["proxy"] = str(cfg.get("proxy") or "").strip()
             cfg.pop("sourcing_rules", None)
             cfg.pop("sourcing_score_weights", None)
             return cfg
@@ -151,6 +153,7 @@ def get_settings() -> dict[str, Any]:
         "request_gap_seconds": 3.0,
         "max_pages_per_query": 2,
         "max_products_per_query": 40,
+        "proxy": "",
         "deepseek": dict(DEFAULT_DEEPSEEK),
     }
 
@@ -164,6 +167,8 @@ def save_settings(data: dict[str, Any]) -> dict[str, Any]:
         "max_pages_per_query": max(1, min(20, int(data.get("max_pages_per_query", cur["max_pages_per_query"])))),
         "max_products_per_query": max(1, min(500, int(data.get("max_products_per_query", cur["max_products_per_query"])))),
     })
+    if "proxy" in data:
+        cur["proxy"] = str(data.get("proxy") or "").strip()
     if "deepseek" in data:
         cur["deepseek"] = _normalize_deepseek(data.get("deepseek"))
     with _connect() as conn:
