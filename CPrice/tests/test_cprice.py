@@ -473,6 +473,44 @@ def test_http_485_status_retries_and_unwraps_tuple(monkeypatch):
     assert dewu_bridge._extract_login_credentials(result)[0] == "jwt"
 
 
+def test_login_485_solver_normalizes_tuple_result(monkeypatch):
+    """485 过码返回值必须是 dict；tuple 包装不能让登录链路再炸 .get()。"""
+    from backend import captcha_guard
+
+    class FakeLogin:
+        @staticmethod
+        def solve_485(_sid, _state, _prof, **_kw):
+            return (200, {"ok": True, "type": 2, "verify": {"code": 1}}, {})
+
+    monkeypatch.setitem(sys.modules, "login572", FakeLogin)
+    result = captcha_guard.solve_login_485("sid-1", {}, {})
+    assert result["ok"] is True
+    assert result["type"] == 2
+
+
+def test_485_retry_accepts_tuple_solver_result(monkeypatch):
+    from backend import captcha_guard, dewu_bridge
+
+    class FakeLogin:
+        @staticmethod
+        def extract_sid(_obj):
+            return "sid-1"
+
+    monkeypatch.setitem(sys.modules, "login572", FakeLogin)
+    monkeypatch.setattr(
+        captcha_guard,
+        "solve_login_485",
+        lambda *_args, **_kw: {"ok": True, "type": 2},
+    )
+    result = dewu_bridge._handle_485_and_retry(
+        (485, {"data": {"sessionId": "sid-1"}}, {}),
+        {},
+        {},
+        lambda: (200, {"code": "200"}, {}),
+    )
+    assert result["code"] == "200"
+
+
 def test_corrupt_session_shapes_do_not_crash_auth_paths(monkeypatch, tmp_path):
     import json
 

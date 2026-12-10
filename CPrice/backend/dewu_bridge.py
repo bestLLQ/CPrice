@@ -158,6 +158,17 @@ def _response_body(result: Any) -> _HTTPResponse:
     return _HTTPResponse({"raw": repr(result)})
 
 
+def _as_response_dict(value: Any) -> _HTTPResponse:
+    """Normalize historical tuple / non-dict auth responses."""
+    if isinstance(value, _HTTPResponse):
+        return value
+    if isinstance(value, tuple):
+        return _response_body(value)
+    if isinstance(value, dict):
+        return _HTTPResponse(dict(value))
+    return _HTTPResponse({"ok": False, "raw": repr(value)})
+
+
 def _response_status(resp: dict[str, Any]) -> int | None:
     status = getattr(resp, "http_status", None)
     if status is not None:
@@ -474,7 +485,7 @@ def _handle_485_and_retry(result: Any, state: dict[str, Any], prof: dict[str, An
             return resp
         log.warning("登录触发 485，自动过码 %d/%d", attempt, captcha_guard.MAX_ATTEMPTS)
         try:
-            solved = captcha_guard.solve_login_485(sid, state, prof)
+            solved = _as_response_dict(captcha_guard.solve_login_485(sid, state, prof))
         except Exception as exc:  # missing playwright / optional captcha deps
             log.warning("登录 485 自动过码组件不可用: %s", exc)
             return {
@@ -543,7 +554,7 @@ def login_sms(phone: str, code: str) -> dict[str, Any]:
     import login572
 
     state, prof = _load_or_init_identity()
-    resp = login572.union_login(state, phone, code)
+    resp = _response_body(login572.union_login(state, phone, code))
     resp = _handle_403_and_retry(resp, state, prof, lambda: login572.union_login(state, phone, code))
     resp = _handle_485_and_retry(resp, state, prof, lambda: login572.union_login(state, phone, code))
     ok = _login_ok(resp)
@@ -562,7 +573,7 @@ def login_password(phone: str, password: str) -> dict[str, Any]:
     import login572
 
     state, prof = _load_or_init_identity()
-    resp = login572.union_login_pwd(state, phone, password)
+    resp = _response_body(login572.union_login_pwd(state, phone, password))
     resp = _handle_403_and_retry(resp, state, prof, lambda: login572.union_login_pwd(state, phone, password))
     resp = _handle_485_and_retry(resp, state, prof, lambda: login572.union_login_pwd(state, phone, password))
     ok = _login_ok(resp)

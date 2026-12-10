@@ -206,7 +206,11 @@ def api_login_pwd(req: PwdLoginReq):
         return JSONResponse(res, status_code=200 if res.get("ok") else 400)
     except Exception as exc:
         logger.exception("password login failed")
-        return JSONResponse({"ok": False, "msg": str(exc)}, status_code=500)
+        msg = str(exc).strip() or exc.__class__.__name__
+        return JSONResponse(
+            {"ok": False, "msg": f"{exc.__class__.__name__}: {msg}"},
+            status_code=500,
+        )
 
 
 @app.post("/api/auth/sms/send")

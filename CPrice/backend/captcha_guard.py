@@ -278,6 +278,9 @@ def solve_login_485(sid: str, state: dict[str, Any], prof: dict[str, Any]) -> di
         logger.info("登录 485 过码 sid=%s… deepseek=%s", str(sid)[:12],
                     (cfg.model if cfg else "未配置"))
         out = login572.solve_485(sid, state, prof, vlm_config=cfg)
+        from .dewu_bridge import _as_response_dict
+
+        out = _as_response_dict(out)
     logger.info("登录 485 %s type=%s", "通过" if out.get("ok") else "未通过",
                 out.get("type"))
     return out
