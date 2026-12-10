@@ -19,6 +19,7 @@ import importlib
 import json
 import logging
 import os
+import random
 import re
 import secrets
 import subprocess
@@ -77,6 +78,17 @@ _IDENTITY_HEX_FIELDS = {
     "oaid": 64,
     "shumeiid_fingerprint": 48,
 }
+
+# Runtime telemetry is derived from the same profile as the static fingerprint.
+# Values must look like a real handset: battery evolves over elapsed time and
+# CPU/memory move slowly instead of being re-rolled on every request.
+TELEMETRY_VERSION = 1
+CPU_TARGET_WINDOW_MS = 20_000
+CPU_STEP_MS = 5_000
+CPU_WEIGHTS = (34, 42, 19, 5)
+MEM_TARGET_WINDOW_MS = 10_000
+BATTERY_START_CHARGING = 15.0
+BATTERY_STOP_CHARGING = 99.5
 
 
 def _catalog_path() -> Path:
@@ -205,6 +217,133 @@ def new_fingerprint() -> str:
     return secrets.token_bytes(24).hex()
 
 
+def _runtime_rng(prof: dict[str, Any], name: str, window: int = 0,
+                 now_ms: int = 0) -> random.Random:
+    """Deterministic per-device RNG; same uuid/window always gets one value."""
+    seed = f"{prof.get('uuid') or 'device'}:{name}"
+    if window:
+        seed += f":{int(now_ms) // int(window)}"
+    return random.Random(seed)
+
+
+def _valid_number(value: Any, low: float, high: float) -> bool:
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and low <= float(value) <= high)
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
+def evolve_runtime_telemetry(prof: dict[str, Any], now_ms: int | None = None) -> bool:
+    """Evolve battery/CPU/memory in place without changing device identity.
+
+    Battery is persisted with ``battery_updated_at`` and continues from the
+    last observed value. CPU/memory are quantized but change at most one
+    bounded step per update, so two requests never see a random jump.
+    """
+    if not isinstance(prof, dict):
+        return False
+    now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    changed = False
+
+    def _set(key: str, value: Any) -> None:
+        nonlocal changed
+        if prof.get(key) != value:
+            prof[key] = value
+            changed = True
+
+    mah = float(prof.get("battery_mah") or 4500)
+    capacity_factor = _clamp(4500.0 / max(2000.0, mah), 0.75, 1.30)
+    rate_rng = _runtime_rng(prof, "battery-rate")
+    if not _valid_number(prof.get("battery_level"), 0, 100):
+        level_rng = _runtime_rng(prof, "battery-initial")
+        _set("battery_level", round(level_rng.uniform(45.0, 85.0), 1))
+    if not _valid_number(prof.get("battery_drain_per_hour"), 2.0, 8.0):
+        _set("battery_drain_per_hour",
+             round(rate_rng.uniform(3.0, 6.0) * capacity_factor, 3))
+    if not _valid_number(prof.get("battery_charge_per_hour"), 8.0, 36.0):
+        _set("battery_charge_per_hour",
+             round(rate_rng.uniform(18.0, 24.0) / capacity_factor, 3))
+    if prof.get("is_charging") not in (0, 1):
+        _set("is_charging", 0 if _runtime_rng(
+            prof, "charging-initial").random() < 0.75 else 1)
+    if not isinstance(prof.get("battery_updated_at"), int):
+        _set("battery_updated_at", now_ms)
+    if not isinstance(prof.get("battery_state_changed_at"), int):
+        _set("battery_state_changed_at", prof["battery_updated_at"])
+
+    battery_updated = int(prof["battery_updated_at"])
+    if now_ms >= battery_updated:
+        elapsed_minutes = max(0.0, (now_ms - battery_updated) / 60_000.0)
+        level = float(prof["battery_level"])
+        if prof["is_charging"] == 1:
+            level = min(100.0, level + elapsed_minutes
+                        * float(prof["battery_charge_per_hour"]) / 60.0)
+            if level >= BATTERY_STOP_CHARGING:
+                level = 100.0
+                if now_ms - int(prof["battery_state_changed_at"]) >= 15 * 60_000:
+                    _set("is_charging", 0)
+                    _set("battery_state_changed_at", now_ms)
+        else:
+            level = max(0.0, level - elapsed_minutes
+                        * float(prof["battery_drain_per_hour"]) / 60.0)
+            if (level <= BATTERY_START_CHARGING
+                    and now_ms - int(prof["battery_state_changed_at"]) >= 45 * 60_000):
+                _set("is_charging", 1)
+                _set("battery_state_changed_at", now_ms)
+        _set("battery_level", round(level, 1))
+        _set("battery_updated_at", now_ms)
+
+    cpu_rng = _runtime_rng(prof, "cpu-initial")
+    if not isinstance(prof.get("telemetry_cpu_busy"), int):
+        _set("telemetry_cpu_busy", int(cpu_rng.choices((0, 1, 2, 3),
+                                                       weights=CPU_WEIGHTS)[0]))
+    if not isinstance(prof.get("telemetry_cpu_updated_at"), int):
+        _set("telemetry_cpu_updated_at", now_ms)
+    cpu_updated = int(prof["telemetry_cpu_updated_at"])
+    if now_ms >= cpu_updated and now_ms - cpu_updated >= CPU_STEP_MS:
+        target_rng = _runtime_rng(prof, "cpu-target", CPU_TARGET_WINDOW_MS, now_ms)
+        target = int(target_rng.choices((0, 1, 2, 3), weights=CPU_WEIGHTS)[0])
+        current = int(prof["telemetry_cpu_busy"])
+        _set("telemetry_cpu_busy", current + _clamp(target - current, -1, 1))
+        _set("telemetry_cpu_updated_at", now_ms)
+
+    ram_mb = float(prof.get("ram_gb") or 8) * 1024.0
+    mem_base = ram_mb * 0.378
+    if not _valid_number(prof.get("mem_free_mb"), 1, ram_mb):
+        mem_rng = _runtime_rng(prof, "mem-initial")
+        _set("mem_free_mb", int(round(mem_base * mem_rng.uniform(0.353, 0.403))))
+    if not isinstance(prof.get("mem_free_updated_at"), int):
+        _set("mem_free_updated_at", now_ms)
+    mem_updated = int(prof["mem_free_updated_at"])
+    if now_ms >= mem_updated and now_ms - mem_updated >= MEM_TARGET_WINDOW_MS:
+        mem_rng = _runtime_rng(prof, "mem-target", MEM_TARGET_WINDOW_MS, now_ms)
+        target = int(round(mem_base * mem_rng.uniform(0.353, 0.403)))
+        current = int(round(float(prof["mem_free_mb"])))
+        max_step = max(16, int(mem_base * 0.015))
+        delta = _clamp(target - current, -max_step, max_step)
+        _set("mem_free_mb", int(round(_clamp(current + delta, 1, ram_mb))))
+        _set("mem_free_updated_at", now_ms)
+
+    if not isinstance(prof.get("telemetry_version"), int):
+        _set("telemetry_version", TELEMETRY_VERSION)
+    return changed
+
+
+def runtime_telemetry_fields(prof: dict[str, Any]) -> dict[str, str]:
+    """Runtime fields used by Dewu recExt-style telemetry payloads."""
+    level = float(prof.get("battery_level") or 0)
+    return {
+        "batteryStat": json.dumps({
+            "batteryLevel": f"{level:.1f}",
+            "isCharging": str(int(prof.get("is_charging") or 0)),
+            "isPowerSaveMode": "1" if level <= 20 else "0",
+        }, separators=(",", ":")),
+        "cpuBusy": str(int(prof.get("telemetry_cpu_busy") or 0)),
+        "memFree": str(int(prof.get("mem_free_mb") or 0)),
+    }
+
 def _fresh_spec(spec: dict[str, Any] | None) -> dict[str, Any]:
     if spec is None:
         return _weighted_choice()
@@ -249,6 +388,7 @@ def new_profile(spec: dict[str, Any] | None = None) -> dict[str, Any]:
         ),
     }
     prof.update(chosen)
+    evolve_runtime_telemetry(prof, now * 1000)
     return prof
 
 
@@ -359,6 +499,13 @@ def profile_problems(prof: dict[str, Any] | None) -> list[str]:
         problems.append("battery_level 超出范围")
     if prof.get("is_charging") not in (0, 1):
         problems.append("is_charging 格式不正确")
+    if prof.get("telemetry_cpu_busy") not in (0, 1, 2, 3):
+        problems.append("telemetry_cpu_busy 格式不正确")
+    ram_mb = float(prof.get("ram_gb") or 0) * 1024.0
+    mem = prof.get("mem_free_mb")
+    if (isinstance(mem, bool) or not isinstance(mem, (int, float))
+            or not 1 <= float(mem) <= ram_mb):
+        problems.append("mem_free_mb 格式不正确")
     return problems
 
 
@@ -642,6 +789,7 @@ def _backfill_profile_meta(prof: dict[str, Any]) -> bool:
         _set("is_charging", 0)
     if not isinstance(prof.get("battery_updated_at"), int):
         _set("battery_updated_at", now * 1000)
+    changed = evolve_runtime_telemetry(prof, now * 1000) or changed
     return changed
 
 
@@ -735,5 +883,5 @@ __all__ = [
     "new_uuid", "new_oaid", "new_fingerprint", "new_profile",
     "mint_sk", "mint_sk_inprocess", "write_mint_result",
     "ensure_profile", "profile_info", "profile_problems", "refresh_sk",
-    "save_profile",
+    "save_profile", "evolve_runtime_telemetry", "runtime_telemetry_fields",
 ]
