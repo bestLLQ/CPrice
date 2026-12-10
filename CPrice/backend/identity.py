@@ -276,6 +276,17 @@ def _write_profile(pf: Path, prof: dict[str, Any]) -> None:
     _atomic_json_write(pf, prof)
 
 
+def save_profile(prof: dict[str, Any]) -> None:
+    """Persist an updated profile for the CURRENT identity (no rotation).
+
+    Used e.g. to restore the login-JWT-embedded SK after a historical
+    403-triggered refresh left header SK out of sync with the token.
+    """
+    if not isinstance(prof, dict) or not prof.get("uuid"):
+        raise ValueError("save_profile 需要带 uuid 的完整画像")
+    _write_profile(profile_file(), prof)
+
+
 def _valid_sk(value: Any) -> str:
     sk = str(value or "").strip()
     return sk if len(sk) > SK_MIN_LENGTH and not any(ch.isspace() for ch in sk) else ""
@@ -724,4 +735,5 @@ __all__ = [
     "new_uuid", "new_oaid", "new_fingerprint", "new_profile",
     "mint_sk", "mint_sk_inprocess", "write_mint_result",
     "ensure_profile", "profile_info", "profile_problems", "refresh_sk",
+    "save_profile",
 ]

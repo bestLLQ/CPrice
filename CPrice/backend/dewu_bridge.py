@@ -57,19 +57,40 @@ def _load_or_init_identity() -> tuple[dict[str, Any], dict[str, Any]]:
         if phone:
             state["phone"] = phone
         login572.save_state(str(sf), state)
+    # SK 以登录 JWT 内嵌值为准（服务端登录时签发的即真机全程使用的那枚）。
+    # 历史上「403→refresh_sk」会把画像 SK 换成新铸值而 JWT 不变，造成
+    # header SK ≠ JWT.SK 的失配；这里发现不一致就回退到 JWT.SK。
+    jwt_sk = ""
+    try:
+        from dewu572.client import jwt_payload
+
+        jwt_sk = str(jwt_payload(str(state.get("x_auth_token") or "")).get("SK") or "")
+    except Exception:
+        jwt_sk = ""
+    if jwt_sk and prof.get("sk") != jwt_sk:
+        import logging
+
+        prof["sk"] = jwt_sk
+        prof["sk_source"] = "jwt"
+        identity.save_profile(prof)
+        state["sk"] = jwt_sk
+        login572.save_state(str(sf), state)
+        logging.getLogger("cprice.auth").warning(
+            "画像 SK 与登录 JWT.SK 不一致（历史 403 重铸副作用），已回退为 JWT.SK")
     elif state.get("sk") != prof.get("sk"):
         state["sk"] = prof["sk"]
         login572.save_state(str(sf), state)
-    # 旧副本仓库可能写入 42 位 skc / 现场生成的 shumeiid。5.72 服务端对
-    # skc 只做格式校验（必须 21 位），42 位会让所有业务请求 403 而登录正常。
-    # 这里在保留设备身份（uuid/OAID/SK/登录态不动）的前提下修正会话级格式。
+    # 真机实测两种合法 skc：adw2 明文通道 21 位、adwx 加密通道 36 位。
+    # 21/36 位都必须原样保留；只有 42 位等旧副本坏格式才修复成 21 位。
     changed = False
     skc = str(state.get("skc") or "").strip()
-    if len(skc) != 21:
+    if len(skc) not in (21, 36):
         import logging
 
         from dewu572.device import new_skc
 
+        logging.getLogger("cprice.auth").warning(
+            "会话 skc 长度 %d 非法（旧副本格式），重铸为 21 位", len(skc))
         state["skc"] = new_skc(21)
         changed = True
     prof_sm = str(prof.get("shumeiid") or "").strip()
@@ -79,7 +100,7 @@ def _load_or_init_identity() -> tuple[dict[str, Any], dict[str, Any]]:
     if changed:
         login572.save_state(str(sf), state)
         logging.getLogger("cprice.auth").info(
-            "已修正会话签名头格式（skc=21位 / shumeiid 对齐设备画像），设备身份保持不变")
+            "已修正会话签名头格式（skc 合法长度 / shumeiid 对齐设备画像），设备身份保持不变")
     return state, prof
 
 

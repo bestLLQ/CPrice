@@ -88,8 +88,8 @@ def test_call_cools_down_and_retries_403_once(monkeypatch):
     assert result["body"]["code"] == 200
 
 
-def test_call_refreshes_sk_and_retries_403(monkeypatch):
-    """HTTP 403 触发一次设备 SK 恢复，并用新 SK 重试。"""
+def test_call_refreshes_sk_only_on_device_rejected(monkeypatch):
+    """只有服务端明说「设备环境异常」才触发 SK 恢复，并用新 SK 重试。"""
     from dewu572 import client
 
     monkeypatch.setenv("CPRICE_MIN_REQUEST_INTERVAL", "0")
@@ -122,6 +122,97 @@ def test_call_refreshes_sk_and_retries_403(monkeypatch):
     assert len(sk_seen) == 2
     assert sk_seen == ["O" * 92, "N" * 92]
     assert result["http"] == 200
+
+
+def test_plain_403_never_refreshes_sk(monkeypatch):
+    """普通 403「请求已拒绝」是端点级风控：只冷却重试，绝不重铸 SK。
+
+    重铸会造成 header SK ≠ 登录 JWT.SK 的永久失配（2026-12 实测教训）。
+    """
+    from dewu572 import client
+
+    monkeypatch.setenv("CPRICE_MIN_REQUEST_INTERVAL", "0")
+    monkeypatch.setenv("CPRICE_403_COOLDOWN", "0")
+    client.PACER.reset()
+    refreshed = []
+    client.set_device_recovery(lambda: refreshed.append(1) or "N" * 92)
+    client._device_recovery_at = 0.0
+    responses = [
+        (403, '{"code":403,"msg":"请求已拒绝"}'.encode("utf-8")),
+        (403, '{"code":403,"msg":"请求已拒绝"}'.encode("utf-8")),
+    ]
+
+    def fake_post(self, path, body, **kwargs):
+        return responses.pop(0)
+
+    monkeypatch.setattr(client.Session, "post", fake_post)
+    monkeypatch.setattr(client, "decrypt_response",
+                        lambda raw: (json.loads(raw), "json"))
+    try:
+        session = client.Session(jwt_uuid="a" * 32)
+        session.headers["SK"] = "O" * 92
+        result = session.call("/api/test", {})
+    finally:
+        client.set_device_recovery(None)
+        client._device_recovery_at = 0.0
+        client.PACER.reset()
+
+    assert refreshed == []
+    assert session.headers["SK"] == "O" * 92
+    assert result["http"] == 403
+
+
+def _device_files(tmp_path, skc, sk="s" * 92, jwt_sk=None):
+    from backend import identity
+
+    payload = {"uuid": "a" * 32, "exp": 1999999999}
+    if jwt_sk:
+        payload["SK"] = jwt_sk
+    session = {
+        "uuid": "a" * 32, "oaid": "b" * 16, "sk": sk,
+        "skc": skc, "adi_pool": ["Z" * 43 + "="],
+        "ltk_suffix": "abc123",
+        "shumeiid": "20260101000000" + "d" * 48,
+        "x_auth_token": _jwt(payload), "login_token": "login-token",
+    }
+    sf = tmp_path / "session.json"
+    pf = tmp_path / "device_profile.json"
+    profile = identity.new_profile()
+    profile["sk"] = sk
+    profile["sk_source"] = "mint"
+    profile["sk_issued_at"] = 1
+    sf.write_text(json.dumps(session), encoding="utf-8")
+    pf.write_text(json.dumps(profile), encoding="utf-8")
+    return sf, pf
+
+
+def test_from_device_keeps_valid_36char_skc(tmp_path):
+    """adwx 加密通道真机 skc 为 36 位，必须原样保留，不得重铸。"""
+    from dewu572 import client
+
+    sf, pf = _device_files(tmp_path, "c" * 35 + "4")
+    s = client.Session.from_device(str(sf), str(pf))
+    assert s.headers["skc"] == "c" * 35 + "4"
+    saved = json.loads(sf.read_text(encoding="utf-8"))
+    assert saved["skc"] == "c" * 35 + "4"
+
+
+def test_from_device_restores_jwt_sk_after_bad_refresh(tmp_path):
+    """历史 403 重铸导致 SK≠JWT.SK 时，回退为 JWT.SK 并回写画像/会话。"""
+    from dewu572 import client
+
+    jwt_sk = "J" * 92
+    sf, pf = _device_files(tmp_path, "c" * 21, sk="s" * 92, jwt_sk=jwt_sk)
+    s = client.Session.from_device(str(sf), str(pf))
+    assert s.headers["SK"] == jwt_sk
+    saved_st = json.loads(sf.read_text(encoding="utf-8"))
+    saved_pf = json.loads(pf.read_text(encoding="utf-8"))
+    assert saved_st["sk"] == jwt_sk
+    assert saved_pf["sk"] == jwt_sk
+    assert saved_pf["sk_source"] == "jwt"
+    # 第二次加载不再告警回写（已一致）
+    s2 = client.Session.from_device(str(sf), str(pf))
+    assert s2.headers["SK"] == jwt_sk
 
 
 def test_from_device_reuses_skc_and_sends_cookie(monkeypatch, tmp_path):

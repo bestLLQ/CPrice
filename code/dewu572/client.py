@@ -37,6 +37,55 @@ def _timing_enabled() -> bool:
     return os.environ.get("CPRICE_DEBUG_TIMING") == "1"
 
 
+def jwt_payload(token: str) -> dict:
+    """解析 X-Auth-Token 的 JWT payload（失败返回空 dict）。"""
+    import base64
+    try:
+        t = token[7:] if token.lower().startswith("bearer ") else token
+        payload = t.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        data = json.loads(base64.urlsafe_b64decode(payload))
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001 - 坏 token 不应中断会话构造
+        return {}
+
+
+# 本机公网 IPv4 缓存（真机 5.72 请求头带 ipvx；只在首次用到时探测一次）。
+_public_ip_cache: str = ""
+_public_ip_probed = False
+
+
+def _public_ipv4() -> str:
+    global _public_ip_cache, _public_ip_probed
+    if _public_ip_probed:
+        return _public_ip_cache
+    _public_ip_probed = True
+    try:
+        r = _curl_text([
+            _CURL_BIN, "-sS", "-4", "-m", "3", "https://api.ipify.org",
+        ])
+        text = (r or "").strip()
+        parts = text.split(".")
+        if len(parts) == 4 and all(x.isdigit() and 0 <= int(x) <= 255 for x in parts):
+            _public_ip_cache = text
+            logger.info("detected public ipv4 for ipvx header: %s", text)
+    except Exception:  # noqa: BLE001 - 探测失败只是少一个仿真头
+        logger.debug("public ipv4 probe failed", exc_info=True)
+    return _public_ip_cache
+
+
+def _curl_text(cmd: list) -> str:
+    import subprocess
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(
+            subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    r = subprocess.run(cmd, capture_output=True, timeout=6, **kwargs)
+    if r.returncode != 0:
+        return ""
+    return (r.stdout or b"").decode("utf-8", "replace")
+
+
 def _atomic_write_json(path: str, obj: dict) -> None:
     tmp = str(path) + f".{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -102,7 +151,7 @@ def failure_message(status: int, obj) -> str:
         "auth_expired": "登录已过期，请重新登录",
         "rate_limited": "请求过于频繁，已触发风控冷却，请 60~90 秒后再试",
         "device_rejected": "设备环境异常，请重建身份或重新登录",
-        "forbidden": "403 常见原因是请求过快触发风控，或当前电脑出口 IP/代理被风控（同一账号真机正常时多为后者；可关闭 VPN/代理或换网络后重试，不是账号被封）",
+        "forbidden": "403 是该接口的账号级风控冷却（实测同会话其它接口正常、同账号真机正常）：新登录设备或此前触发过 485 的账号，搜索等敏感接口会被冷却 30~60 分钟。请等待后重试或换网络/账号；不是参数错误，也不是账号被封",
         "http_error": "上游接口返回异常状态",
         "business_error": "业务请求失败",
     }
@@ -259,16 +308,15 @@ class Session:
         token = st.get("x_auth_token") or ""
         login_token = st.get("login_token") or ""
         adi_pool = st.get("adi_pool") or [st.get("adi", "")]
-        # 会话里保存的 skc 必须原样复用（5.72 实测为 21 位，会话内固定）。
-        # 只有缺失或长度不是 21 位时才重铸：早期版本/旧副本曾写入 42 位 skc，
-        # 服务端只做格式校验，42 位会被直接拒成 HTTP 403「请求已拒绝」
-        # （登录接口不校验 skc，所以表现为“登录成功但业务全 403”）。
-        # 21 位合法值绝不能每次启动随机改，否则同账号会被识别为设备环境变化。
+        # 会话里保存的 skc 必须原样复用。真机抓包实测两种合法长度：
+        # sks=0,adw2（明文通道）配 21 位会话常量；sks=1,adwx（加密通道）
+        # 配 36 位。21/36 位都合法，绝不能重铸——重铸合法 skc 等于告诉
+        # 服务端“设备环境变了”。只有缺失或 42 位等旧副本坏格式才修复。
         skc = str(st.get("skc") or st.get("skc_signed") or "").strip()
-        if len(skc) != 21:
+        if len(skc) not in (21, 36):
             if skc:
                 logger.warning(
-                    "session skc 长度 %d != 21（旧格式），重铸为 21 位并回写会话",
+                    "session skc 长度 %d 非法（旧副本格式），重铸为 21 位并回写会话",
                     len(skc))
             skc = new_skc(21)
             st["skc"] = skc
@@ -286,6 +334,28 @@ class Session:
                 _atomic_write_json(session_path, st)
             except OSError:
                 pass
+        # SK 必须与登录时服务端签进 JWT 的那一枚一致（真机全程如此）。
+        # 历史上 403→refresh_sk 会把 header SK 换成新铸值而 JWT 不变，
+        # 造成 SK≠JWT.SK 的失配。这里以 JWT.SK 为准并回写修复历史损坏。
+        sk = str(prof.get("sk") or st.get("sk") or "")
+        jwt_sk = str(jwt_payload(token).get("SK") or "")
+        if jwt_sk and sk != jwt_sk:
+            logger.warning(
+                "SK 与登录 JWT 内嵌 SK 不一致（历史 403 重铸副作用），"
+                "已回退为 JWT.SK 并回写画像/会话")
+            sk = jwt_sk
+            st["sk"] = sk
+            try:
+                _atomic_write_json(session_path, st)
+            except OSError:
+                logger.warning("回写 session sk 失败", exc_info=True)
+            if profile_path and os.path.exists(profile_path):
+                try:
+                    prof["sk"] = sk
+                    prof["sk_source"] = "jwt"
+                    _atomic_write_json(profile_path, prof)
+                except OSError:
+                    logger.warning("回写 profile sk 失败", exc_info=True)
         headers = {
             "ltk": new_ltk(st.get("ltk_suffix") or ""),
             "app_build": "5.72.0.10",
@@ -304,11 +374,12 @@ class Session:
             "User-Agent": "duapp/5.72.0(android;%s)" % android,
             "X-Auth-Token": token,
             "isRoot": "0", "emu": "0", "isProxy": "0",
-            "SK": prof.get("sk") or st.get("sk", ""),
+            "SK": sk,
             "edk": edk,
             "dps": "1", "sks": "1,adwx",
             "skc": skc,
             "adi": adi_pool[0] if adi_pool else "",
+            "ipvx": _public_ipv4(),
             "Cookie": ("duToken=" + login_token) if login_token else "",
         }
         proxy = proxy if proxy is not None else os.environ.get("DEWU_PROXY", "")
@@ -486,9 +557,22 @@ class Session:
                 logger.info("dewu %s captcha solved, retrying business request", path)
                 continue
 
-            # 403 先尝试换一个新铸造的 SK 再重试；BANNED/401 不重试。
-            recover_device = status == 403 and kind_error in ("forbidden", "device_rejected")
-            retryable = kind_error == "rate_limited" or recover_device
+            # 403 处理原则（2026-12 实测定性）：
+            # - 普通 403「请求已拒绝」是账号×端点级风控冷却，与 SK/skc/设备
+            #   参数无关。重铸 SK 反而造成 header SK ≠ JWT.SK 的永久失配，
+            #   所以只做冷却后重试一次，绝不重铸。
+            # - 只有服务端明说「设备/环境异常」才走 SK 恢复钩子。
+            # - BANNED/401 不重试。
+            recover_device = status == 403 and kind_error == "device_rejected"
+            retryable = kind_error == "rate_limited" or status == 403
+            if status == 403:
+                server_msg = str(obj.get("msg") or obj.get("message") or "")
+                logger.warning(
+                    "dewu %s http=403 (%s) 服务端msg=%r%s",
+                    path, kind_error, server_msg,
+                    "（端点级风控：同账号真机正常时请等待 30~60 分钟或换网络）"
+                    if kind_error == "forbidden" else "",
+                )
             if not rate_retry_done and retryable:
                 rate_retry_done = True
                 if recover_device:
