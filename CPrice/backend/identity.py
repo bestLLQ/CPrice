@@ -16,6 +16,7 @@ when the core identity fields are unusable, or via the explicit
 from __future__ import annotations
 
 import importlib
+import hashlib
 import json
 import logging
 import os
@@ -525,16 +526,79 @@ def _load_mint_module():
     return importlib.import_module("mint")
 
 
-def mint_sk_inprocess() -> str:
+def _identity_md5(ssaid: str, brand: str, vendor: str, model: str) -> tuple[str, str]:
+    """复算 LF 身份摘要：md5(SSAID + dbra + dmf + dme) 的前后 16 位。"""
+    raw = f"{ssaid}{brand}{vendor}{model}".encode("latin1", "ignore")
+    digest = hashlib.md5(raw).hexdigest()
+    return digest[:16], digest[16:32]
+
+
+def _sk_arg_from_profile(prof: dict[str, Any] | None) -> bytes:
+    """构造带设备参数的 /call ARG。
+
+    硬件/安装身份字段固定：dbra/dme/dmf、ifaid/iaid、dmc、OAID、shumeiid。
+    每次 mint 只轮换 tkuid；这是真机 ARG 中本来就每次随机的字段，也是
+    朋友的实测方案里用于让 /call 返回新 SK 的轮换点。
+    """
+    if not isinstance(prof, dict) or not prof.get("uuid"):
+        return b""
+
+    uuid = str(prof.get("uuid"))
+    brand = str(prof.get("device_brand") or "")
+    model = str(prof.get("device_trait") or "")
+    vendor = str(prof.get("device_brand") or "")
+    oaid = str(prof.get("oaid") or "")
+    shumeiid = str(prof.get("shumeiid") or "")
+    tkuid = secrets.token_hex(8)
+    dmc, _nmc = _identity_md5(uuid, brand, vendor, model)
+
+    # libargs.setf 可以从空 buffer 逐步追加字段，不需要预置 dev_lfarg_0.bin。
+    from backend.sk_mint import libargs
+
+    buf = b""
+    for name, value in (
+        ("dbra", brand),
+        ("dmf", vendor),
+        ("dme", model),
+        ("ifaid", uuid),
+        ("iaid", uuid),
+        ("dmc", dmc),
+        ("bkv", oaid),
+        ("smid", shumeiid),
+        ("bssm", shumeiid),
+        ("tkuid", tkuid),
+        ("sk", ""),
+    ):
+        if value or name == "sk":
+            buf = libargs.setf(buf, name, value)
+    logger.info(
+        "SK mint ARG: device=%s brand=%s uuid=%s dmc=%s rotate=tkuid(%s)",
+        model, brand, uuid, dmc, tkuid,
+    )
+    return buf
+
+
+def mint_sk_inprocess(prof: dict[str, Any] | None = None) -> str:
     """Mint an SK in this process. Native simulator crashes cannot be caught."""
     try:
         mint = _load_mint_module()
         if mint is None:
             return ""
+        argbuf = _sk_arg_from_profile(prof)
+        if argbuf:
+            # native 会用 SZ_ANDROID_ID 现算 iaid/nmc/ncm/ncmn，必须和 ARG 一致。
+            os.environ["SZ_ANDROID_ID"] = str(prof.get("uuid") or "")
         lfgen = importlib.import_module("lfgen")
-        raw, _arg = lfgen.gen(b"")
+        raw, _arg = lfgen.gen(argbuf)
         res = mint.call_call(raw)
         sk = _valid_sk(res.get("sk"))
+        logger.info(
+            "SK mint /call http=%s kind=%s sm=%s sk=%s",
+            res.get("http"),
+            "mint" if not res.get("sm") else "row",
+            "yes" if res.get("sm") else "no",
+            (sk[:10] + "…") if sk else "-",
+        )
         if res.get("http") == 200 and not res.get("sm") and sk:
             return sk
     except Exception:  # noqa: BLE001 - mint failure must surface as an empty SK
@@ -543,7 +607,7 @@ def mint_sk_inprocess() -> str:
     return ""
 
 
-def _mint_sk_subprocess() -> str:
+def _mint_sk_subprocess(prof: dict[str, Any] | None = None) -> str:
     """Run the native Unicorn minter in a disposable child process.
 
     On some Windows PyInstaller builds the bundled Unicorn/DLL layer raises an
@@ -561,6 +625,8 @@ def _mint_sk_subprocess() -> str:
         result_file = Path(tmp) / "result.json"
         env = os.environ.copy()
         env["CPRICE_SK_MINT_INPROCESS"] = "1"
+        if isinstance(prof, dict) and prof.get("uuid"):
+            env["CPRICE_SK_MINT_PROFILE_JSON"] = json.dumps(prof, separators=(",", ":"))
         kwargs: dict[str, Any] = {
             "env": env,
             "stdin": subprocess.DEVNULL,
@@ -620,7 +686,11 @@ def _mint_sk_subprocess() -> str:
 def write_mint_result(output: Path | str) -> bool:
     """Internal child-process entry point used by :mod:`run`."""
     out = Path(output)
-    sk = mint_sk_inprocess()
+    try:
+        env_prof = json.loads(os.environ.get("CPRICE_SK_MINT_PROFILE_JSON") or "")
+    except Exception:
+        env_prof = None
+    sk = mint_sk_inprocess(env_prof if isinstance(env_prof, dict) else None)
     payload = {"ok": bool(sk), "sk": sk}
     try:
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -633,15 +703,15 @@ def write_mint_result(output: Path | str) -> bool:
     return bool(sk)
 
 
-def mint_sk() -> str:
+def mint_sk(prof: dict[str, Any] | None = None) -> str:
     """Mint a fresh SK, isolating native simulation in frozen builds."""
     if is_frozen() and os.environ.get("CPRICE_SK_MINT_INPROCESS") != "1":
-        return _mint_sk_subprocess()
-    return mint_sk_inprocess()
+        return _mint_sk_subprocess(prof)
+    return mint_sk_inprocess(prof)
 
 
 def _fresh_sk(prof: dict[str, Any]) -> str:
-    sk = _valid_sk(mint_sk())
+    sk = _valid_sk(mint_sk(prof))
     if not sk:
         prof["sk_source"] = "none"
         prof["sk_issued_at"] = 0
@@ -713,7 +783,7 @@ def refresh_sk(reason: str = "") -> str:
     if not isinstance(prof, dict) or not prof.get("uuid"):
         return ""
     old = _valid_sk(prof.get("sk"))
-    sk = _valid_sk(mint_sk())
+    sk = _valid_sk(mint_sk(prof))
     if not sk or sk == old:
         logger.warning("SK refresh failed (%s)", reason or "-")
         return ""

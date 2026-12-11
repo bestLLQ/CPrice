@@ -757,7 +757,7 @@ def test_first_run_device_identity_is_generated_once(tmp_path, monkeypatch):
     monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
     from backend import identity
 
-    monkeypatch.setattr(identity, "mint_sk", lambda: "9" * 92)
+    monkeypatch.setattr(identity, "mint_sk", lambda prof=None: "9" * 92)
     p1 = identity.ensure_profile()
     assert len(p1["uuid"]) == 16
     assert len(p1["oaid"]) == 64
@@ -805,7 +805,7 @@ def test_legacy_profile_keeps_identity_and_login_binding(tmp_path, monkeypatch):
         "build_id": "UKQ1.230924.001",
         "identity_version": 1,
     }), encoding="utf-8")
-    monkeypatch.setattr(identity, "mint_sk", lambda: "6" * 92)
+    monkeypatch.setattr(identity, "mint_sk", lambda prof=None: "6" * 92)
 
     prof = identity.ensure_profile()
     assert prof["uuid"] == old_uuid
@@ -823,7 +823,7 @@ def test_auth_status_exposes_masked_device_and_reset_rotates(tmp_path, monkeypat
     from backend import dewu_bridge, identity
     from backend.paths import session_file
 
-    monkeypatch.setattr(identity, "mint_sk", lambda: "7" * 92)
+    monkeypatch.setattr(identity, "mint_sk", lambda prof=None: "7" * 92)
     prof = identity.ensure_profile()
     status = dewu_bridge.auth_status()
     assert status["device_ready"] is True

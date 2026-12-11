@@ -129,7 +129,7 @@ def test_legacy_profile_backfills_runtime_fields_without_rotation(tmp_path, monk
         "is_charging": 0,
     }
     profile_file().write_text(json.dumps(old), encoding="utf-8")
-    monkeypatch.setattr(identity, "mint_sk", lambda: (_ for _ in ()).throw(
+    monkeypatch.setattr(identity, "mint_sk", lambda prof=None: (_ for _ in ()).throw(
         AssertionError("runtime backfill must not rotate identity")))
 
     prof = identity.ensure_profile()

@@ -57,9 +57,9 @@ def _load_or_init_identity() -> tuple[dict[str, Any], dict[str, Any]]:
         if phone:
             state["phone"] = phone
         login572.save_state(str(sf), state)
-    # SK 以登录 JWT 内嵌值为准（服务端登录时签发的即真机全程使用的那枚）。
-    # 历史上「403→refresh_sk」会把画像 SK 换成新铸值而 JWT 不变，造成
-    # header SK ≠ JWT.SK 的失配；这里发现不一致就回退到 JWT.SK。
+    # SK 以画像/会话当前值为准。403 后 mint 出的新 SK 是服务端刚刚签发的
+    # 设备令牌，必须继续使用；如果这里强制回退 JWT.SK，新 SK 会在下一次
+    # Session.from_device 时被丢掉，403 恢复就永远不生效。
     jwt_sk = ""
     try:
         from dewu572.client import jwt_payload
@@ -67,19 +67,15 @@ def _load_or_init_identity() -> tuple[dict[str, Any], dict[str, Any]]:
         jwt_sk = str(jwt_payload(str(state.get("x_auth_token") or "")).get("SK") or "")
     except Exception:
         jwt_sk = ""
-    if jwt_sk and prof.get("sk") != jwt_sk:
-        import logging
-
-        prof["sk"] = jwt_sk
-        prof["sk_source"] = "jwt"
-        identity.save_profile(prof)
-        state["sk"] = jwt_sk
-        login572.save_state(str(sf), state)
-        logging.getLogger("cprice.auth").warning(
-            "画像 SK 与登录 JWT.SK 不一致（历史 403 重铸副作用），已回退为 JWT.SK")
-    elif state.get("sk") != prof.get("sk"):
+    if state.get("sk") != prof.get("sk"):
         state["sk"] = prof["sk"]
         login572.save_state(str(sf), state)
+    if prof.get("sk_source") == "mint" and jwt_sk and prof.get("sk") != jwt_sk:
+        import logging
+
+        logging.getLogger("cprice.auth").info(
+            "403 后已启用设备重铸 SK（old-jwt=%s… new=%s…）",
+            str(jwt_sk)[:10], str(prof.get("sk"))[:10])
     # 真机实测两种合法 skc：adw2 明文通道 21 位、adwx 加密通道 36 位。
     # 21/36 位都必须原样保留；只有 42 位等旧副本坏格式才修复成 21 位。
     changed = False

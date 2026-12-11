@@ -124,11 +124,8 @@ def test_call_refreshes_sk_only_on_device_rejected(monkeypatch):
     assert result["http"] == 200
 
 
-def test_plain_403_never_refreshes_sk(monkeypatch):
-    """普通 403「请求已拒绝」是端点级风控：只冷却重试，绝不重铸 SK。
-
-    重铸会造成 header SK ≠ 登录 JWT.SK 的永久失配（2026-12 实测教训）。
-    """
+def test_plain_403_refreshes_sk_once(monkeypatch):
+    """403 后必须按固定设备参数换取新 SK，且一次调用只重铸一次。"""
     from dewu572 import client
 
     monkeypatch.setenv("CPRICE_MIN_REQUEST_INTERVAL", "0")
@@ -157,8 +154,8 @@ def test_plain_403_never_refreshes_sk(monkeypatch):
         client._device_recovery_at = 0.0
         client.PACER.reset()
 
-    assert refreshed == []
-    assert session.headers["SK"] == "O" * 92
+    assert refreshed == [1]
+    assert session.headers["SK"] == "N" * 92
     assert result["http"] == 403
 
 
@@ -215,22 +212,21 @@ def test_from_device_keeps_valid_36char_skc(tmp_path):
     assert saved["skc"] == "c" * 35 + "4"
 
 
-def test_from_device_restores_jwt_sk_after_bad_refresh(tmp_path):
-    """历史 403 重铸导致 SK≠JWT.SK 时，回退为 JWT.SK 并回写画像/会话。"""
+def test_from_device_keeps_refreshed_profile_sk(tmp_path):
+    """403 后的新 SK 已持久化到 profile/session，重启后必须继续用。"""
     from dewu572 import client
 
     jwt_sk = "J" * 92
-    sf, pf = _device_files(tmp_path, "c" * 21, sk="s" * 92, jwt_sk=jwt_sk)
+    sf, pf = _device_files(tmp_path, "c" * 21, sk="N" * 92, jwt_sk=jwt_sk)
     s = client.Session.from_device(str(sf), str(pf))
-    assert s.headers["SK"] == jwt_sk
+    assert s.headers["SK"] == "N" * 92
     saved_st = json.loads(sf.read_text(encoding="utf-8"))
     saved_pf = json.loads(pf.read_text(encoding="utf-8"))
-    assert saved_st["sk"] == jwt_sk
-    assert saved_pf["sk"] == jwt_sk
-    assert saved_pf["sk_source"] == "jwt"
-    # 第二次加载不再告警回写（已一致）
+    assert saved_st["sk"] == "N" * 92
+    assert saved_pf["sk"] == "N" * 92
+    assert saved_pf["sk_source"] == "mint"
     s2 = client.Session.from_device(str(sf), str(pf))
-    assert s2.headers["SK"] == jwt_sk
+    assert s2.headers["SK"] == "N" * 92
 
 
 def test_from_device_reuses_skc_and_sends_cookie(monkeypatch, tmp_path):

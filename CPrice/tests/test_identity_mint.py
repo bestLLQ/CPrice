@@ -84,7 +84,7 @@ def test_device_reset_fails_without_writing_profile_when_mint_is_unavailable(
     from backend import identity
     from backend.paths import profile_file
 
-    monkeypatch.setattr(identity, "mint_sk", lambda: "")
+    monkeypatch.setattr(identity, "mint_sk", lambda prof=None: "")
 
     with pytest.raises(RuntimeError) as exc:
         identity.ensure_profile(force=True)
@@ -156,7 +156,7 @@ def test_existing_sk_is_kept_even_if_not_mint_source(monkeypatch, tmp_path):
     old["sk"] = attached_sk
     old["sk_source"] = "template"
     profile_file().write_text(json.dumps(old), encoding="utf-8")
-    monkeypatch.setattr(identity, "mint_sk", lambda: "Q" * 92)
+    monkeypatch.setattr(identity, "mint_sk", lambda prof=None: "Q" * 92)
 
     prof = identity.ensure_profile()
     saved = json.loads(profile_file().read_text(encoding="utf-8"))
@@ -174,7 +174,7 @@ def test_unusable_profile_rebuilds_and_keeps_backup(monkeypatch, tmp_path):
     old = _legacy_profile()
     old["sk"] = ""  # 核心字段损坏
     profile_file().write_text(json.dumps(old), encoding="utf-8")
-    monkeypatch.setattr(identity, "mint_sk", lambda: "R" * 92)
+    monkeypatch.setattr(identity, "mint_sk", lambda prof=None: "R" * 92)
 
     prof = identity.ensure_profile()
     assert prof["uuid"] != old["uuid"]
@@ -192,7 +192,7 @@ def test_device_reset_propagates_mint_failure(monkeypatch, tmp_path):
 
     session_file().write_text(
         '{"phone":"13800138000","uuid":"0123456789abcdef"}', encoding="utf-8")
-    monkeypatch.setattr(identity, "mint_sk", lambda: "")
+    monkeypatch.setattr(identity, "mint_sk", lambda prof=None: "")
 
     with pytest.raises(RuntimeError):
         dewu_bridge.reset_device()
@@ -213,7 +213,7 @@ def test_refresh_sk_after_403_updates_profile_and_session(monkeypatch, tmp_path)
     profile_file().write_text(json.dumps(prof), encoding="utf-8")
     session_file().write_text(
         json.dumps({"uuid": prof["uuid"], "sk": "O" * 92}), encoding="utf-8")
-    monkeypatch.setattr(identity, "mint_sk", lambda: "N" * 92)
+    monkeypatch.setattr(identity, "mint_sk", lambda prof=None: "N" * 92)
 
     assert identity.refresh_sk("test-403") == "N" * 92
     saved_prof = json.loads(profile_file().read_text(encoding="utf-8"))
@@ -227,7 +227,7 @@ def test_refresh_sk_after_403_updates_profile_and_session(monkeypatch, tmp_path)
 def test_mint_result_file_round_trip(monkeypatch, tmp_path):
     from backend import identity
 
-    monkeypatch.setattr(identity, "mint_sk_inprocess", lambda: "B" * 92)
+    monkeypatch.setattr(identity, "mint_sk_inprocess", lambda prof=None: "B" * 92)
     out = tmp_path / "nested" / "result.json"
 
     assert identity.write_mint_result(out) is True
@@ -255,7 +255,7 @@ def test_ensure_profile_honours_explicit_catalog_model(monkeypatch, tmp_path):
     from backend import identity
 
     spec = {d["device_trait"]: d for d in identity.catalog_devices()}["PJD110"]
-    monkeypatch.setattr(identity, "mint_sk", lambda: "5" * 92)
+    monkeypatch.setattr(identity, "mint_sk", lambda prof=None: "5" * 92)
 
     prof = identity.ensure_profile(force=True, spec=spec)
     assert prof["device_trait"] == "PJD110"
@@ -299,3 +299,55 @@ def test_harness_find_sk_mint_dir_uses_meipass_when_frozen(monkeypatch, tmp_path
     monkeypatch.delenv("SZ_MINT_DIR", raising=False)
     resolved = harness._find_sk_mint_dir(here=str(fake_meipass), meipass=str(fake_meipass))
     assert Path(resolved) == fake_meipass / "backend" / "sk_mint"
+
+
+def test_sk_arg_uses_fixed_profile_and_rotates_tkuid_only(monkeypatch):
+    """SK mint 的硬件/安装身份固定，只有 tkuid 每次轮换。"""
+    from backend import identity
+
+    prof = {
+        "uuid": "0123456789abcdef",
+        "oaid": "A" * 64,
+        "shumeiid": "20240101000000" + "B" * 48,
+        "device_brand": "OnePlus",
+        "device_trait": "KB2000",
+        "sk": "old",
+    }
+    monkeypatch.setattr(identity.secrets, "token_hex", lambda n: "1" * (n * 2))
+    first = identity._sk_arg_from_profile(prof)
+
+    monkeypatch.setattr(identity.secrets, "token_hex", lambda n: "2" * (n * 2))
+    second = identity._sk_arg_from_profile(prof)
+
+    from backend.sk_mint.libargs import getf, pairs
+    assert len(pairs(first)) == len(pairs(second))
+    assert getf(first, "dme") == "KB2000"
+    assert getf(first, "dbra") == getf(second, "dbra") == "OnePlus"
+    assert getf(first, "ifaid") == getf(second, "ifaid") == prof["uuid"]
+    assert getf(first, "dmc") == getf(second, "dmc")
+    assert getf(first, "tkuid") == "1" * 16
+    assert getf(second, "tkuid") == "2" * 16
+    assert getf(first, "sk") == getf(second, "sk") == ""
+
+
+def test_refresh_sk_passes_current_profile_to_mint(monkeypatch, tmp_path):
+    monkeypatch.setenv("CPRICE_DATA_DIR", str(tmp_path))
+    from backend import identity
+    from backend.paths import profile_file, session_file
+
+    prof = identity.new_profile()
+    prof["sk"] = "O" * 92
+    profile_file().write_text(json.dumps(prof), encoding="utf-8")
+    session_file().write_text(
+        json.dumps({"uuid": prof["uuid"], "sk": "O" * 92}), encoding="utf-8")
+
+    seen = {}
+
+    def fake_mint(arg_prof):
+        seen.update(arg_prof or {})
+        return "N" * 92
+
+    monkeypatch.setattr(identity, "mint_sk", fake_mint)
+    assert identity.refresh_sk("test-403") == "N" * 92
+    assert seen.get("uuid") == prof["uuid"]
+    assert seen.get("device_trait") == prof["device_trait"]

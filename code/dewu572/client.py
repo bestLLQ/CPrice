@@ -397,28 +397,18 @@ class Session:
                 _atomic_write_json(session_path, st)
             except OSError:
                 pass
-        # SK 必须与登录时服务端签进 JWT 的那一枚一致（真机全程如此）。
-        # 历史上 403→refresh_sk 会把 header SK 换成新铸值而 JWT 不变，
-        # 造成 SK≠JWT.SK 的失配。这里以 JWT.SK 为准并回写修复历史损坏。
+        # SK 以画像/会话当前值为准。403 后 mint 出的新 SK 是服务端刚刚
+        # 按当前设备参数签发的设备令牌，必须继续用；如果强制回退 JWT.SK，
+        # 403 恢复的新 SK 会在下一次构造 Session 时被丢掉。
         sk = str(prof.get("sk") or st.get("sk") or "")
         jwt_sk = str(jwt_payload(token).get("SK") or "")
-        if jwt_sk and sk != jwt_sk:
-            logger.warning(
-                "SK 与登录 JWT 内嵌 SK 不一致（历史 403 重铸副作用），"
-                "已回退为 JWT.SK 并回写画像/会话")
+        if not sk and jwt_sk:
             sk = jwt_sk
-            st["sk"] = sk
-            try:
-                _atomic_write_json(session_path, st)
-            except OSError:
-                logger.warning("回写 session sk 失败", exc_info=True)
-            if profile_path and os.path.exists(profile_path):
-                try:
-                    prof["sk"] = sk
-                    prof["sk_source"] = "jwt"
-                    _atomic_write_json(profile_path, prof)
-                except OSError:
-                    logger.warning("回写 profile sk 失败", exc_info=True)
+        elif sk and jwt_sk and sk != jwt_sk:
+            logger.info(
+                "使用当前设备 SK（profile=%s… jwt=%s…）",
+                sk[:10], jwt_sk[:10],
+            )
         import secrets
         from .device import ALT
         ltk_suffix = str(st.get("ltk_suffix") or "").strip()
@@ -640,13 +630,11 @@ class Session:
                 logger.info("dewu %s captcha solved, retrying business request", path)
                 continue
 
-            # 403 处理原则（2026-12 实测定性）：
-            # - 普通 403「请求已拒绝」是账号×端点级风控冷却，与 SK/skc/设备
-            #   参数无关。重铸 SK 反而造成 header SK ≠ JWT.SK 的永久失配，
-            #   所以只做冷却后重试一次，绝不重铸。
-            # - 只有服务端明说「设备/环境异常」才走 SK 恢复钩子。
-            # - BANNED/401 不重试。
-            recover_device = status == 403 and kind_error == "device_rejected"
+            # 403 处理原则：只要命中 403，就按当前固定设备参数 mint 新 SK。
+            # 设备画像不轮换，只轮换 ARG.tkuid；新 SK 立即替换本 Session 并
+            # 由 identity.refresh_sk 回写 profile/session。普通风控冷却仍然
+            # 会保留一次冷却重试；BANNED/401 不重试。
+            recover_device = status == 403
             retryable = kind_error == "rate_limited" or status == 403
             if status == 403:
                 server_msg = str(obj.get("msg") or obj.get("message") or "")
